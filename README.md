@@ -5,12 +5,9 @@
 
 **Self-hosted live-stream recorder for YouTube, Twitch, Kick and Rumble.**
 
-Add the channels you care about, and Stream Monitor records every live stream
-as it starts, using [yt-dlp](https://github.com/yt-dlp/yt-dlp). Everything runs
-in a single Docker container: the web UI, SQLite database, background monitor
-and recording pipeline. You don't need a cloud service or an external database,
-and there's nothing to install on the host besides Docker. Recordings go
-straight to a folder you control.
+Stream Monitor monitors YouTube, Twitch, Kick, and Rumble channels for live streams and automatically records them. Channels are checked every 60 seconds for live streams. When a live stream is detected, recording begins, and the video is saved to a directory of your choice, either locally or remotely (SMB).
+
+The application is specifically designed to handle remote (SMB) storage reliably by allowing up to 60 minutes for recordings to complete, remux, and finalize before considering the process finished.
 
 Built with FastAPI, SQLite, yt-dlp, FFmpeg and Deno.
 
