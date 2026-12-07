@@ -9,6 +9,8 @@ Stream Monitor monitors YouTube, Twitch, Kick, and Rumble channels for live stre
 
 The application is specifically designed to handle remote (SMB) storage reliably by allowing up to 60 minutes for recordings to complete, remux, and finalize before considering the process finished.
 
+You're able to playback streams recorded and files are streamed with HTTP Range requests, so multi-gigabyte recordings on a NAS/SMB mount start quickly and seek without downloading the whole file.
+
 Built with FastAPI, SQLite, yt-dlp, FFmpeg and Deno.
 
 ---
@@ -18,8 +20,7 @@ Built with FastAPI, SQLite, yt-dlp, FFmpeg and Deno.
 - **Set and forget:** add a channel once, and every live stream is recorded automatically.
 - **Four platforms:** YouTube, Twitch, Kick and Rumble.
 - **Everything bundled:** FFmpeg, Deno, yt-dlp and `curl-cffi` come in the image.
-- **Your files:** video recordings (MP4 by default) and a plain SQLite database, on your own disk.
-- **Web UI:** dashboard, channels, recording history, per-recording logs and settings.
+- **Web UI:** dashboard, channels, recording history, video playback, and settings.
 - **Multi-architecture:** runs natively on `linux/amd64` and `linux/arm64`.
 
 ---
@@ -36,7 +37,7 @@ Click any image to see it full size.
 
 <a href="screenshots/screenshot2.png"><img src="screenshots/screenshot2.png" alt="Channels page with the add form and channel list" width="720"></a>
 
-**Recordings:** history with status, duration, size, filters and actions.
+**Recordings:** video playback and history with status, duration, size, filters and actions.
 
 <a href="screenshots/screenshot3.png"><img src="screenshots/screenshot3.png" alt="Recordings page with recording history and filters" width="720"></a>
 
@@ -56,6 +57,10 @@ Click any image to see it full size.
 `docker compose version`), on a machine that stays awake, such as a Linux
 server, NAS or always-on mini PC. Docker Desktop on a laptop works for testing,
 but it pauses when the laptop sleeps.
+
+Follow these instructions to install docker engine on Ubuntu: <a href="https://docs.docker.com/engine/install/ubuntu/#install-using-the-repository">Install Docker Engine on Ubuntu</a> 
+
+After installing docker engine, follow below instructions.
 
 ### 1. Create the folders
 
@@ -244,6 +249,12 @@ only delete files inside the mounted recordings folder.
 ---
 
 ## Troubleshooting
+
+### Browser cache
+
+If you run into any web UI issues after updating the application, specifically with fuctionality not working or responding. Clear your browser cache.
+
+### Docker troubleshooting
 
 | Symptom | Check |
 | --- | --- |
