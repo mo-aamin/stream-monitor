@@ -111,6 +111,90 @@ def test_recordings_endpoints(client):
     assert "No recordings" in page.text
 
 
+def _seed_recording(client, *, status="completed", filename="clip.mp4", data=b"", outside=None):
+    ctx = client.app.state.ctx
+    row = ctx.db.create_recording(
+        channel_id=None,
+        platform="youtube",
+        channel_name="Test",
+        title="Stream",
+        video_id=None,
+        url="https://example.com",
+        log_path="",
+    )
+    recording_id = int(row["id"])
+    directory = outside if outside is not None else ctx.config.recordings_dir
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / filename
+    path.write_bytes(data)
+    ctx.db.finish_recording(recording_id, status=status, filename=filename, filepath=str(path))
+    return recording_id
+
+
+def test_recording_video_streams_with_ranges(client):
+    payload = bytes(range(256)) * 40  # 10 KiB, compressible enough to tempt gzip
+    recording_id = _seed_recording(client, data=payload)
+    url = f"/api/recordings/{recording_id}/video"
+
+    full = client.get(url, headers={"Accept-Encoding": "gzip"})
+    assert full.status_code == 200
+    assert full.headers["content-type"] == "video/mp4"
+    assert full.headers["accept-ranges"] == "bytes"
+    assert "content-encoding" not in full.headers
+    assert full.headers["content-disposition"].startswith("inline")
+    assert full.content == payload
+
+    partial = client.get(url, headers={"Range": "bytes=0-99", "Accept-Encoding": "gzip"})
+    assert partial.status_code == 206
+    assert partial.headers["content-range"] == f"bytes 0-99/{len(payload)}"
+    assert "content-encoding" not in partial.headers
+    assert partial.content == payload[:100]
+
+    seek = client.get(url, headers={"Range": f"bytes={len(payload) - 10}-"})
+    assert seek.status_code == 206
+    assert seek.content == payload[-10:]
+
+    assert client.head(url).status_code == 200
+
+    # Everything else is still compressed.
+    page = client.get("/recordings", headers={"Accept-Encoding": "gzip"})
+    assert page.headers.get("content-encoding") == "gzip"
+
+
+def test_recording_video_rejections(client, tmp_path):
+    assert client.get("/api/recordings/999/video").status_code == 404
+
+    for status in ("failed", "interrupted", "recording"):
+        rid = _seed_recording(client, status=status, filename=f"{status}.mp4", data=b"x")
+        assert client.get(f"/api/recordings/{rid}/video").status_code == 409
+
+    stopped = _seed_recording(client, status="stopped", filename="stopped.mp4", data=b"ok")
+    response = client.get(f"/api/recordings/{stopped}/video")
+    assert response.status_code == 200
+    assert response.content == b"ok"
+
+    outside = _seed_recording(client, filename="evil.mp4", data=b"x", outside=tmp_path / "elsewhere")
+    assert client.get(f"/api/recordings/{outside}/video").status_code == 400
+
+    partial = _seed_recording(client, filename="clip.mp4.part", data=b"x")
+    assert client.get(f"/api/recordings/{partial}/video").status_code == 404
+
+    missing = _seed_recording(client, filename="gone.mp4", data=b"x")
+    (client.app.state.ctx.config.recordings_dir / "gone.mp4").unlink()
+    assert client.get(f"/api/recordings/{missing}/video").status_code == 404
+
+
+def test_recordings_page_play_button(client):
+    _seed_recording(client, filename="done.mp4", data=b"x")
+    _seed_recording(client, status="stopped", filename="stopped.mp4", data=b"x")
+    _seed_recording(client, status="failed", filename="bad.mp4", data=b"x")
+    _seed_recording(client, status="interrupted", filename="cut.mp4", data=b"x")
+    page = client.get("/recordings")
+    assert page.status_code == 200
+    assert page.text.count('data-action="play-recording"') == 2
+    assert 'id="player-dialog"' in page.text
+
+
 def test_api_404_shape(client):
     response = client.get("/api/does-not-exist")
     assert response.status_code == 404

@@ -92,6 +92,14 @@
           </td>
           <td class="actions-cell">
             <div class="row-actions">
+            {% if rec.status in ('completed', 'stopped') and rec.filepath %}
+              <button class="icon-btn" type="button" data-action="play-recording" data-id="{{ rec.id }}"
+                      data-title="{{ rec.channel_name or 'Recording' }} — {{ rec.title or rec.filename }}"
+                      data-filename="{{ rec.filename or '' }}"
+                      title="Play recording" aria-label="Play recording">
+                <svg class="icon"><use href="#i-play"/></svg>
+              </button>
+            {% endif %}
             {% if rec.status == 'recording' %}
               <button class="icon-btn danger" type="button" data-action="stop-recording" data-id="{{ rec.id }}"
                       title="Stop recording" aria-label="Stop recording">
@@ -131,9 +139,23 @@
   <div class="empty-state">
     <div class="empty-icon"><svg class="icon"><use href="#i-recordings"/></svg></div>
     <h3>No recordings{% if status_filter %} with this status{% endif %}</h3>
-    <p>Recordings appear here once a live channel has been captured. Video playback is intentionally not included.</p>
+    <p>Recordings appear here once a live channel has been captured. Completed and stopped recordings can be played right here.</p>
     <a class="btn ghost sm" href="/channels">Manage channels</a>
   </div>
   {% endif %}
 </section>
+
+<dialog id="player-dialog" class="dialog dialog-player">
+  <header class="dialog-head">
+    <div>
+      <p class="eyebrow">Playback</p>
+      <h2 id="player-dialog-title">Recording</h2>
+    </div>
+    <button class="icon-btn" type="button" data-action="close-dialog" aria-label="Close">✕</button>
+  </header>
+  <div class="player-body">
+    <video id="player-video" controls preload="metadata" playsinline></video>
+    <div id="player-error" class="player-error hidden" role="alert"></div>
+  </div>
+</dialog>
 {% endblock %}

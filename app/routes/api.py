@@ -6,6 +6,7 @@ import asyncio
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import FileResponse
 
 from ..database import DuplicateChannelError
 from ..services.platforms import (
@@ -21,6 +22,31 @@ _STOPPING_MESSAGE = "Stopping — the recording will finish post-processing in t
 # Deleting a recording that is still active waits (blocking the request) for it
 # to stop; keep that bounded rather than using the long stop_timeout setting.
 _DELETE_STOP_TIMEOUT = 120.0
+
+# Statuses whose output file is finalized and can be played in the browser.
+PLAYABLE_STATUSES = frozenset({"completed", "stopped"})
+
+# MIME types for the in-browser player. Anything not listed is served as a
+# generic binary; the player shows a "can't be played" message for it.
+_VIDEO_MEDIA_TYPES = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".ts": "video/mp2t",
+    ".flv": "video/x-flv",
+}
+
+
+class RecordingFileResponse(FileResponse):
+    """FileResponse tuned for multi-gigabyte files on network (SMB/NAS) storage.
+
+    Starlette's FileResponse already answers HTTP Range requests with 206, so the
+    browser only fetches the byte ranges it plays or seeks to. Reads run in a
+    worker thread; a larger chunk means fewer round trips to the network share.
+    """
+
+    chunk_size = 1024 * 1024
 
 
 def _ctx(request: Request):
@@ -318,6 +344,31 @@ async def recording_log(request: Request, recording_id: int):
         "log": tail_text(path, 250_000),
         "recording": recording,
     }
+
+
+@router.api_route("/recordings/{recording_id}/video", methods=["GET", "HEAD"])
+def recording_video(request: Request, recording_id: int):
+    # A plain (sync) handler runs in the thread pool, so slow stat() calls on a
+    # network share never block the event loop.
+    ctx = _ctx(request)
+    recording = ctx.db.get_recording(recording_id)
+    if recording is None:
+        raise HTTPException(404, "Recording not found.")
+    if recording["status"] not in PLAYABLE_STATUSES or not recording.get("filepath"):
+        raise HTTPException(409, "Only completed or stopped recordings can be played.")
+    file_path = Path(recording["filepath"]).resolve()
+    recordings_dir = Path(ctx.config.recordings_dir).resolve()
+    if not file_path.is_relative_to(recordings_dir):
+        raise HTTPException(400, "Refusing to serve a file outside the recordings directory.")
+    if file_path.suffix.lower() == ".part" or not file_path.is_file():
+        raise HTTPException(404, "Recording file not found.")
+    return RecordingFileResponse(
+        file_path,
+        media_type=_VIDEO_MEDIA_TYPES.get(file_path.suffix.lower(), "application/octet-stream"),
+        filename=recording.get("filename") or file_path.name,
+        content_disposition_type="inline",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
 
 
 @router.post("/recordings/{recording_id}/stop")

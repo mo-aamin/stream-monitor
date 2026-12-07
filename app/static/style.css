@@ -932,6 +932,31 @@ code {
 .dialog-head h2 { margin: 0; font-size: 16px; }
 .dialog .log-view { margin: 0; border: 0; border-radius: 0 0 14px 14px; max-height: 66vh; }
 
+/* Video player overlay */
+.dialog-player { width: min(1280px, 96vw); overflow: hidden; }
+.dialog-player .dialog-head h2 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: calc(96vw - 120px);
+}
+.player-body { background: #000; border-radius: 0 0 14px 14px; }
+.player-body video {
+  display: block;
+  width: 100%;
+  max-height: calc(90vh - 80px);
+  background: #000;
+}
+.player-error {
+  margin: 0;
+  padding: 28px 22px;
+  background: var(--panel-2);
+  color: var(--text-2);
+  border-left: 3px solid var(--red);
+  white-space: pre-line;
+  line-height: 1.5;
+}
+
 /* ------------------------------------------------------------------- errors */
 .error-panel { text-align: center; padding: 52px 24px; }
 .error-code { margin: 0 0 6px; font-size: 54px; line-height: 1; font-weight: 800; letter-spacing: -0.04em; color: var(--accent-2); }
@@ -1273,6 +1298,8 @@ code {
 }
 .dialog::backdrop { background: rgba(0, 0, 0, 0.6); }
 .dialog-head { border-bottom-color: var(--border); }
+.player-body { border-radius: 0 0 var(--radius) var(--radius); }
+.player-error { background: var(--panel-3); }
 
 .footer { border-top-color: var(--border); color: var(--muted); }
 
