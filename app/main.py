@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import APP_NAME, __version__
 from .config import AppConfig, load_config
@@ -93,6 +94,25 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         return response
 
 
+class SelectiveGZipMiddleware:
+    """GZip everything except recording video streams.
+
+    Compressing video wastes CPU and breaks HTTP Range (206) responses, which
+    the player relies on to seek through multi-gigabyte files.
+    """
+
+    def __init__(self, app: ASGIApp, minimum_size: int = 600) -> None:
+        self.app = app
+        self.gzip = GZipMiddleware(app, minimum_size=minimum_size)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        path = scope.get("path", "") if scope["type"] == "http" else ""
+        if path.startswith("/api/recordings/") and path.endswith("/video"):
+            await self.app(scope, receive, send)
+        else:
+            await self.gzip(scope, receive, send)
+
+
 def create_app(config: AppConfig | None = None, *, start_monitor: bool | None = None) -> FastAPI:
     app_config = config or load_config()
 
@@ -142,7 +162,7 @@ def create_app(config: AppConfig | None = None, *, start_monitor: bool | None = 
     )
     app.state.config = app_config
 
-    app.add_middleware(GZipMiddleware, minimum_size=600)
+    app.add_middleware(SelectiveGZipMiddleware, minimum_size=600)
     app.add_middleware(SecurityHeadersMiddleware)
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

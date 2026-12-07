@@ -297,6 +297,85 @@
     }
   }
 
+  /* ----------------------------------------------------------------- player */
+  // Native <video> streams the file with HTTP Range requests, so a multi-GB
+  // recording on a network share is never downloaded in full: the browser only
+  // fetches what it plays or seeks to.
+  const PLAYER_ERRORS = {
+    1: "Playback was aborted.",
+    2: "A network error interrupted playback. The recordings share may be slow or unavailable.",
+    3: "The video could not be decoded. The file may be damaged or use an unsupported codec.",
+    4: "This file's format or codec can't be played in the browser (for example MKV, MPEG-TS, or VP9/AV1 in Safari). Open it from the recordings folder in a desktop player such as VLC.",
+  };
+
+  function stopPlayer() {
+    const video = $("#player-video");
+    if (!video) return;
+    video.pause();
+    // Dropping the source and reloading aborts any in-flight range request.
+    video.removeAttribute("src");
+    video.load();
+  }
+
+  function closeDialog(dialog) {
+    if (!dialog) return;
+    if (typeof dialog.close === "function") dialog.close();
+    else dialog.removeAttribute("open");
+    if (dialog.id === "player-dialog") stopPlayer();
+  }
+
+  function openPlayer(button) {
+    const dialog = $("#player-dialog");
+    const video = $("#player-video");
+    const title = $("#player-dialog-title");
+    const errorBox = $("#player-error");
+    if (!dialog || !video) return;
+    if (title) title.textContent = button.dataset.title || `Recording #${button.dataset.id}`;
+    if (errorBox) {
+      errorBox.textContent = "";
+      errorBox.classList.add("hidden");
+    }
+    dialog.dataset.filename = button.dataset.filename || "";
+    video.classList.remove("hidden");
+    video.src =`/api/recordings/${encodeURIComponent(button.dataset.id)}/video`;
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
+    video.play().catch(() => {
+      /* autoplay may be blocked; the controls remain available */
+    });
+  }
+
+  function setupPlayer() {
+    const dialog = $("#player-dialog");
+    const video = $("#player-video");
+    const errorBox = $("#player-error");
+    if (!dialog || !video) return;
+    // Covers Escape, the close button and backdrop clicks.
+    dialog.addEventListener("close", stopPlayer);
+    video.addEventListener("error", async () => {
+      // An error fired after the source was cleared on close is expected.
+      const src = video.getAttribute("src");
+      if (!src || !errorBox) return;
+      const code = video.error ? video.error.code : 0;
+      let message = PLAYER_ERRORS[code] || "This recording could not be played.";
+      // The media element can't tell "file missing" from "unsupported format";
+      // a cheap HEAD request to the same URL gives the server's real answer.
+      try {
+        const probe = await fetch(src, { method: "HEAD" });
+        if (probe.status === 404) message = "The video file no longer exists in the recordings folder.";
+        else if (probe.status === 409) message = "This recording can't be played until it has finished.";
+        else if (!probe.ok) message = `The server could not serve this file (HTTP ${probe.status}).`;
+      } catch (_) {
+        /* keep the media error message */
+      }
+      if (video.getAttribute("src") !== src) return; // closed or switched meanwhile
+      const filename = dialog.dataset.filename;
+      errorBox.textContent = filename ? `${message}\nFile: ${filename}` : message;
+      errorBox.classList.remove("hidden");
+      video.classList.add("hidden");
+    });
+  }
+
   const actions = {
     "monitor-toggle": async (button) => {
       setBusy(button, true);
@@ -416,6 +495,10 @@
       }
     },
 
+    "play-recording": (button) => {
+      openPlayer(button);
+    },
+
     "recording-log": async (button) => {
       setBusy(button, true);
       try {
@@ -482,10 +565,9 @@
       await saveSettings(button);
     },
 
-    "close-dialog": () => {
-      const dialog = $("#log-dialog");
-      if (dialog && typeof dialog.close === "function") dialog.close();
-      else if (dialog) dialog.removeAttribute("open");
+    "close-dialog": (button) => {
+      const dialog = (button && button.closest && button.closest("dialog")) || $("dialog[open]");
+      closeDialog(dialog);
     },
   };
 
@@ -576,12 +658,13 @@
     updateTimes();
     window.setInterval(updateTimes, 30000);
     loadVersions(false);
-    const dialog = $("#log-dialog");
-    if (dialog) {
+    setupPlayer();
+    document.querySelectorAll("dialog.dialog").forEach((dialog) => {
+      // A click on the backdrop targets the <dialog> element itself.
       dialog.addEventListener("click", (event) => {
-        if (event.target === dialog) actions["close-dialog"]();
+        if (event.target === dialog) closeDialog(dialog);
       });
-    }
+    });
   }
 
   if (document.readyState === "loading") {

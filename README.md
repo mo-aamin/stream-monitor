@@ -221,8 +221,13 @@ Run `id -u` and `id -g` on the host to find your IDs. If needed, run
 **Cookies (optional):** mount a Netscape-format `cookies.txt` read-only and set
 its path in **Settings → Cookies file**.
 
-**Watching recordings:** you can't play or download recordings in the web UI.
-Open the `recordings` folder on the host, or point it at a NAS mount.
+**Watching recordings:** completed and stopped recordings have a **Play** button on the
+Recordings page. It opens the video in an overlay. The browser streams the file
+with HTTP Range requests, so even multi-gigabyte files on a NAS/SMB mount start
+quickly and seek without downloading the whole file. Nothing is transcoded, so
+only formats the browser can decode will play. The default MP4 (H.264/AAC)
+output plays everywhere. MKV, MPEG-TS, or VP9/AV1 (in Safari) show a "can't be
+played" message; open those from the `recordings` folder in a desktop player.
 
 ---
 
@@ -270,6 +275,14 @@ a `sha-…` tag or a digest instead.
 ---
 
 ## Changelog
+
+### v1.4 — 2026-12-06
+
+- **Play recordings in the browser.** Completed and stopped recordings have a **Play**
+  button on the Recordings page that opens the video in an overlay. The file
+  is streamed with HTTP Range requests, so multi-gigabyte recordings on a
+  NAS/SMB mount start quickly and seek without downloading the whole file.
+  Formats the browser can't decode (MKV, MPEG-TS) show a clear message.
 
 ### v1.3.1 — 2026-11-24
 
