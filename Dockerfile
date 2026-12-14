@@ -4,9 +4,14 @@ FROM python:3.12-slim-bookworm
 
 LABEL org.opencontainers.image.licenses="GPL-3.0-only"
 
-ARG DENO_VERSION=2.9.8
+# Leave DENO_VERSION / YTDLP_VERSION empty to install the latest release.
+ARG DENO_VERSION=
 ARG YTDLP_VERSION=
 ARG TARGETARCH
+# Any new value (CI passes the run id) invalidates the cache from the apt step
+# on, so every build fetches the newest Debian packages (ffmpeg/ffprobe), Deno,
+# yt-dlp, curl-cffi and yt-dlp-ejs instead of reusing old cached layers.
+ARG RUNTIME_CACHEBUST=
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -18,7 +23,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # ffmpeg/ffprobe for muxing, curl for health checks and Deno download,
 # tzdata for the TZ environment variable, gosu for PUID/PGID privilege drop.
-RUN apt-get update \
+RUN echo "Runtime cache bust: ${RUNTIME_CACHEBUST:-none}" \
+    && apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
@@ -43,9 +50,12 @@ RUN set -eux; \
         arm64) DENO_ARCH="aarch64" ;; \
         *) echo "Unsupported architecture: $BUILD_ARCH" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL --retry 3 \
-        "https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/deno-${DENO_ARCH}-unknown-linux-gnu.zip" \
-        -o /tmp/deno.zip; \
+    if [ -n "${DENO_VERSION}" ]; then \
+        DENO_URL="https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/deno-${DENO_ARCH}-unknown-linux-gnu.zip"; \
+    else \
+        DENO_URL="https://github.com/denoland/deno/releases/latest/download/deno-${DENO_ARCH}-unknown-linux-gnu.zip"; \
+    fi; \
+    curl -fsSL --retry 3 "$DENO_URL" -o /tmp/deno.zip; \
     unzip -q /tmp/deno.zip -d /usr/local/bin; \
     rm -f /tmp/deno.zip; \
     chmod 0755 /usr/local/bin/deno; \
@@ -56,10 +66,16 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt \
     && if [ -n "${YTDLP_VERSION}" ]; then \
-        pip install --no-cache-dir "yt-dlp[default,curl-cffi]==${YTDLP_VERSION}"; \
+        pip install --no-cache-dir --upgrade "yt-dlp[default,curl-cffi]==${YTDLP_VERSION}"; \
     else \
-        pip install --no-cache-dir "yt-dlp[default,curl-cffi]"; \
-    fi
+        pip install --no-cache-dir --upgrade "yt-dlp[default,curl-cffi]"; \
+    fi \
+    && echo "---- Runtime versions ----" \
+    && deno --version | head -1 \
+    && ffmpeg -version | head -1 \
+    && ffprobe -version | head -1 \
+    && echo "yt-dlp $(yt-dlp --version)" \
+    && (pip show curl-cffi yt-dlp-ejs 2>/dev/null | grep -E '^(Name|Version):' || true)
 
 COPY LICENSE ./
 COPY app ./app

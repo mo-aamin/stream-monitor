@@ -155,6 +155,21 @@ curl -fsS http://localhost:8080/healthz
 string only changes between releases, so check the image digest to confirm a
 new build.
 
+Every published build installs the latest releases of yt-dlp (with
+`curl-cffi` and yt-dlp's EJS support, at the versions yt-dlp supports) and
+Deno, plus the newest Debian packages for FFmpeg/ffprobe. Nothing is reused from
+the build cache, so pulling a fresh image also updates these tools. To
+check what an image contains:
+
+```bash
+sudo docker compose exec stream-monitor yt-dlp --version
+```
+
+Building it yourself? `make build` does the same. It runs
+`RUNTIME_CACHEBUST=$(date +%s) docker compose build --pull`. To pin a tool,
+set `YTDLP_VERSION` or `DENO_VERSION` in `.env`, or as repository variables
+for the GitHub workflow.
+
 ---
 
 ## Where your data lives
