@@ -41,6 +41,30 @@ def _resolve(configured: str | None, name: str) -> str | None:
     return shutil.which(name)
 
 
+async def _fs(func, *args):
+    """Run a blocking file operation in a worker thread.
+
+    Recordings usually live on a network share that can stall for seconds while
+    ffmpeg rewrites a multi-gigabyte file; doing that on the event loop would
+    freeze the web UI and API.
+    """
+    return await asyncio.to_thread(func, *args)
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _non_empty_file(path: str) -> bool:
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) > 0
+    except OSError:
+        return False
+
+
 async def _run(args: list[str], timeout: float) -> tuple[int, str]:
     process = await asyncio.create_subprocess_exec(
         *args,
@@ -128,7 +152,7 @@ async def ensure_playable(filepath: str, cfg: dict[str, Any]) -> tuple[str, str 
         return filepath, None
     is_part = filepath.endswith(".part")
     target = filepath[:-5] if is_part else filepath
-    if not target.lower().endswith(".mp4") or not os.path.isfile(filepath):
+    if not target.lower().endswith(".mp4") or not await _fs(os.path.isfile, filepath):
         return filepath, None
 
     ffprobe = _resolve(cfg.get("ffprobe_path"), "ffprobe")
@@ -149,8 +173,8 @@ async def ensure_playable(filepath: str, cfg: dict[str, Any]) -> tuple[str, str 
     if trim_to is None:
         if is_mp4 and not is_part:
             return filepath, None
-        if is_mp4 and is_part and not os.path.exists(target):
-            os.replace(filepath, target)
+        if is_mp4 and is_part and not await _fs(os.path.exists, target):
+            await _fs(os.replace, filepath, target)
             return target, "Renamed finished .part file."
 
     tmp = target[:-4] + ".remux.tmp.mp4"
@@ -166,11 +190,8 @@ async def ensure_playable(filepath: str, cfg: dict[str, Any]) -> tuple[str, str 
         ],
         REMUX_TIMEOUT,
     )
-    if code != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+    if code != 0 or not await _fs(_non_empty_file, tmp):
+        await _fs(_remove_quietly, tmp)
         detail = out.strip().splitlines()[-1] if out.strip() else f"exit {code}"
         logger.warning("Remux of %s failed: %s", filepath, detail)
         action = (
@@ -181,15 +202,12 @@ async def ensure_playable(filepath: str, cfg: dict[str, Any]) -> tuple[str, str 
         return filepath, f"{action} failed ({detail}); original kept."
 
     final = target
-    if os.path.exists(final) and final != filepath:
+    if final != filepath and await _fs(os.path.exists, final):
         # Never clobber a different finished file.
         final = target[:-4] + ".remuxed.mp4"
-    os.replace(tmp, final)
+    await _fs(os.replace, tmp, final)
     if final != filepath:
-        try:
-            os.remove(filepath)
-        except OSError:
-            pass
+        await _fs(_remove_quietly, filepath)
     notes = []
     if not is_mp4:
         notes.append(f"Remuxed {fmt} recording to a playable MP4.")

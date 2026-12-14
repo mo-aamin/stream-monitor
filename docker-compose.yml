@@ -5,8 +5,12 @@ services:
     build:
       context: .
       args:
-        DENO_VERSION: ${DENO_VERSION:-2.9.8}
+        # Empty = latest release. Set RUNTIME_CACHEBUST to a new value
+        # (e.g. RUNTIME_CACHEBUST=$(date +%s) docker compose build --pull)
+        # to refresh ffmpeg, Deno, yt-dlp, curl-cffi and yt-dlp-ejs.
+        DENO_VERSION: ${DENO_VERSION:-}
         YTDLP_VERSION: ${YTDLP_VERSION:-}
+        RUNTIME_CACHEBUST: ${RUNTIME_CACHEBUST:-}
     image: stream-monitor:latest
     container_name: stream-monitor
     restart: unless-stopped

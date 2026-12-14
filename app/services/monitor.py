@@ -74,6 +74,11 @@ QUICK_RETRY_LIMIT = 2
 SHUTDOWN_STOP_TIMEOUT = 100.0
 # Fragment / per-format files created while a download is in progress.
 _INTERMEDIATE_RE = re.compile(r"\.f\d+\.|-Frag\d+\.")
+# How often the path/size of active recordings is re-read from disk. Requests
+# only ever see this cached value: the recordings directory is often a network
+# share that can stall for seconds while a large file is written or remuxed,
+# and touching it from the event loop would freeze the whole web UI.
+ACTIVE_REFRESH_INTERVAL = 5.0
 
 
 def _is_complete_output(filepath: str | None, size: int | None) -> bool:
@@ -84,6 +89,37 @@ def _is_complete_output(filepath: str | None, size: int | None) -> bool:
     if name.endswith((".part", ".ytdl")) or _INTERMEDIATE_RE.search(name):
         return False
     return os.path.isfile(filepath)
+
+
+def _file_size(filepath: str | None) -> int | None:
+    if not filepath:
+        return None
+    try:
+        return os.path.getsize(filepath)
+    except OSError:
+        return None
+
+
+def probe_active_output(
+    directory: str, prefix: str, fallback: str | None
+) -> tuple[str | None, int | None]:
+    """Blocking: locate an in-progress recording's file and its size."""
+    resolved = find_output_by_prefix(directory, prefix)
+    if resolved is None and fallback and os.path.exists(fallback):
+        resolved = fallback
+    return resolved, _file_size(resolved)
+
+
+def resolve_final_output(directory: str, prefix: str, fallback: str | None) -> str | None:
+    """Blocking: locate a stopped recording's file, preferring the non-.part name."""
+    filepath = find_output_by_prefix(directory, prefix)
+    if filepath is None and fallback and os.path.exists(fallback):
+        filepath = fallback
+    if filepath and filepath.endswith(".part"):
+        final_path = filepath[:-5]
+        if os.path.exists(final_path):
+            filepath = final_path
+    return filepath
 
 
 def find_output_by_prefix(directory: str, prefix: str) -> str | None:
@@ -175,8 +211,10 @@ class ActiveRecording:
     log_truncated: bool = False
     filepath: str | None = None
     filename: str | None = None
+    size_bytes: int | None = None
     stop_requested: bool = False
     finalized: bool = False
+    refreshing: bool = False
     stop_task: asyncio.Task | None = None
     output_tail: deque[str] = field(default_factory=lambda: deque(maxlen=200))
 
@@ -197,6 +235,7 @@ class Monitor:
         self._tools = tools
 
         self._task: asyncio.Task | None = None
+        self._files_task: asyncio.Task | None = None
         self._bg_tasks: set[asyncio.Task] = set()
         # Created in start() so constructing a Monitor never binds to an event
         # loop (important for tests and for Python 3.9/3.10 compatibility).
@@ -254,24 +293,11 @@ class Monitor:
         ]
 
     def _serialize_active(self, active: ActiveRecording) -> dict[str, Any]:
-        resolved = find_output_by_prefix(active.output_dir, active.file_prefix)
-        if resolved is None and active.filepath and os.path.exists(active.filepath):
-            resolved = active.filepath
-        if resolved and resolved != active.filepath:
-            active.filepath = resolved
-            active.filename = os.path.basename(resolved)
-            try:
-                self._db.update_recording(
-                    active.recording_id, filepath=resolved, filename=active.filename
-                )
-            except Exception:  # noqa: BLE001 - status display must not fail
-                logger.debug("Could not persist active recording path", exc_info=True)
-        size = None
-        if resolved:
-            try:
-                size = os.path.getsize(resolved)
-            except OSError:
-                size = None
+        # In-memory only: this runs on every page render and status request,
+        # so it must never touch the (possibly network) recordings directory.
+        # refresh_active_files() keeps filepath/size_bytes current.
+        resolved = active.filepath
+        size = active.size_bytes
         display_name = active.filename
         if display_name and display_name.endswith(".part"):
             display_name = display_name[:-5]
@@ -289,6 +315,7 @@ class Monitor:
             "size_bytes": size,
             "size_human": human_size(size),
             "stop_requested": active.stop_requested,
+            "finalizing": active.finalized,
         }
 
     def status(self) -> dict[str, Any]:
@@ -314,6 +341,10 @@ class Monitor:
         self._wake_event = asyncio.Event()
         self._check_gate = asyncio.Semaphore(4)
         self._task = asyncio.create_task(self._loop(), name="streammonitor-loop")
+        if self._files_task is None or self._files_task.done():
+            self._files_task = asyncio.create_task(
+                self._files_loop(), name="streammonitor-files"
+            )
         logger.info("Monitor loop started")
 
     async def shutdown(self) -> None:
@@ -328,6 +359,9 @@ class Monitor:
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 self._task.cancel()
             self._task = None
+        if self._files_task is not None:
+            self._files_task.cancel()
+            self._files_task = None
         for task in list(self._bg_tasks):
             if not task.done() and not task.get_name().startswith("recording-"):
                 task.cancel()
@@ -390,6 +424,60 @@ class Monitor:
                 logger.exception("Unexpected monitor loop error")
                 await self._wait(15.0)
         self._next_run_at = None
+
+    # ------------------------------------------------------- active file info
+    async def _files_loop(self) -> None:
+        stop_event = self._stop_event
+        assert stop_event is not None
+        while not stop_event.is_set():
+            # Each probe runs in its own task, so one stalled share access
+            # cannot hold up the others (or this loop).
+            for active in self._refreshable():
+                self._background(self._refresh_one(active))
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=ACTIVE_REFRESH_INTERVAL)
+            except asyncio.TimeoutError:
+                pass
+
+    def _refreshable(self) -> list[ActiveRecording]:
+        return [
+            active
+            for active in list(self._active.values())
+            if not active.finalized and not active.refreshing
+        ]
+
+    async def refresh_active_files(self) -> None:
+        """Re-read the path and size of every active recording (off the event loop)."""
+        pending = self._refreshable()
+        if pending:
+            await asyncio.gather(
+                *(self._refresh_one(active) for active in pending), return_exceptions=True
+            )
+
+    async def _refresh_one(self, active: ActiveRecording) -> None:
+        active.refreshing = True
+        try:
+            resolved, size = await asyncio.to_thread(
+                probe_active_output, active.output_dir, active.file_prefix, active.filepath
+            )
+        except Exception:  # noqa: BLE001 - status display must not fail
+            logger.debug("Could not read active recording file", exc_info=True)
+            return
+        finally:
+            active.refreshing = False
+        if active.finalized:
+            # _finalize owns the path from here on.
+            return
+        active.size_bytes = size
+        if resolved and resolved != active.filepath:
+            active.filepath = resolved
+            active.filename = os.path.basename(resolved)
+            try:
+                self._db.update_recording(
+                    active.recording_id, filepath=resolved, filename=active.filename
+                )
+            except Exception:  # noqa: BLE001 - status display must not fail
+                logger.debug("Could not persist active recording path", exc_info=True)
 
     async def _wait(self, timeout: float) -> None:
         wake_event = self._wake_event
@@ -999,13 +1087,15 @@ class Monitor:
         active.finalized = True
         cfg = self._settings.typed()
 
-        filepath = find_output_by_prefix(active.output_dir, active.file_prefix)
-        if filepath is None and active.filepath and os.path.exists(active.filepath):
+        # All file access below runs in a worker thread: the recordings
+        # directory may be a network share that is slow while it is busy.
+        try:
+            filepath = await asyncio.to_thread(
+                resolve_final_output, active.output_dir, active.file_prefix, active.filepath
+            )
+        except Exception:  # noqa: BLE001 - never lose the recording over this
+            logger.exception("Could not locate the output of recording %s", active.recording_id)
             filepath = active.filepath
-        if filepath and filepath.endswith(".part"):
-            final_path = filepath[:-5]
-            if os.path.exists(final_path):
-                filepath = final_path
         if filepath:
             # Live HLS is recorded by ffmpeg as MPEG-TS. yt-dlp never remuxes
             # YouTube's merged video+audio live download, so do it here.
@@ -1020,12 +1110,12 @@ class Monitor:
                 except OSError:
                     pass
         filename = os.path.basename(filepath) if filepath else active.filename
-        size = None
-        if filepath:
-            try:
-                size = os.path.getsize(filepath)
-            except OSError:
-                size = None
+        size = await asyncio.to_thread(_file_size, filepath) if filepath else None
+        complete = (
+            await asyncio.to_thread(_is_complete_output, filepath, size)
+            if filepath and size
+            else False
+        )
 
         if self._shutting_down:
             status = "interrupted"
@@ -1033,7 +1123,7 @@ class Monitor:
             status = "stopped"
         elif exit_code == 0 and not read_error:
             status = "completed"
-        elif not read_error and _is_complete_output(filepath, size):
+        elif not read_error and complete:
             # yt-dlp often exits non-zero at the end of a live stream (for
             # example "Did not get any data blocks") after it has already
             # merged a complete file. Treat that as a finished recording.

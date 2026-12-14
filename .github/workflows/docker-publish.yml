@@ -129,10 +129,16 @@ jobs:
           # Skip the provenance attestation manifests, which GHCR lists as
           # "unknown/unknown" platforms alongside the real images.
           provenance: false
-          # Optional build-time pins; set these as repository variables to
-          # override the Dockerfile defaults.
+          # Always start from the newest python:3.12-slim-bookworm base image.
+          pull: true
+          # DENO_VERSION / YTDLP_VERSION are optional pins (repository
+          # variables); unset means the latest release. RUNTIME_CACHEBUST is
+          # unique per run (and per re-run attempt), so the apt, Deno and pip
+          # layers are never reused from cache and every build gets the newest
+          # ffmpeg/ffprobe, Deno, yt-dlp, curl-cffi and yt-dlp-ejs.
           build-args: |
-            DENO_VERSION=${{ vars.DENO_VERSION || '2.9.8' }}
+            DENO_VERSION=${{ vars.DENO_VERSION }}
             YTDLP_VERSION=${{ vars.YTDLP_VERSION }}
+            RUNTIME_CACHEBUST=${{ github.run_id }}-${{ github.run_attempt }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

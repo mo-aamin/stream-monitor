@@ -1,7 +1,7 @@
 .PHONY: build up down logs restart shell test
 
 build:
-	docker compose build
+	RUNTIME_CACHEBUST=$$(date +%s) docker compose build --pull
 
 up:
 	docker compose up -d --build
