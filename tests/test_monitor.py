@@ -105,6 +105,57 @@ def _make_active(ctx, tmp_path, prefix):
     return active, output_dir, log_path
 
 
+def test_status_never_touches_recordings_dir(ctx, tmp_path, monkeypatch):
+    """Page renders and /api/status must not block on a slow (network) share."""
+    import app.services.monitor as monitor_module
+
+    prefix = "2026-11-18_08-00-00 - YouTube - X - "
+    active, output_dir, _ = _make_active(ctx, tmp_path, prefix)
+    active.filepath = str(output_dir / f"{prefix}Live.mp4.part")
+    active.filename = os.path.basename(active.filepath)
+    active.size_bytes = 4096
+    monitor = ctx.monitor
+    monitor._active[active.recording_id] = active
+    monitor._active_by_channel[active.channel_id] = active.recording_id
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("status() touched the recordings directory")
+
+    monkeypatch.setattr(monitor_module, "find_output_by_prefix", forbidden)
+    monkeypatch.setattr(monitor_module.os.path, "getsize", forbidden)
+    monkeypatch.setattr(monitor_module.os.path, "exists", forbidden)
+
+    status = monitor.status()
+    item = status["active"][0]
+    assert item["filepath"] == active.filepath
+    assert item["filename"] == f"{prefix}Live.mp4"
+    assert item["size_bytes"] == 4096
+    assert item["finalizing"] is False
+
+
+def test_refresh_active_files_updates_cache_and_db(ctx, tmp_path):
+    prefix = "2026-11-18_09-00-00 - YouTube - X - "
+    active, output_dir, _ = _make_active(ctx, tmp_path, prefix)
+    part = output_dir / f"{prefix}Live.mp4.part"
+    part.write_bytes(b"x" * 2048)
+    monitor = ctx.monitor
+    monitor._active[active.recording_id] = active
+
+    asyncio.run(monitor.refresh_active_files())
+
+    assert active.filepath == str(part)
+    assert active.size_bytes == 2048
+    assert active.refreshing is False
+    recording = ctx.db.get_recording(active.recording_id)
+    assert recording["filepath"] == str(part)
+
+    # Once finalizing, the refresher leaves the recording alone.
+    active.finalized = True
+    part.write_bytes(b"x" * 10)
+    asyncio.run(monitor.refresh_active_files())
+    assert active.size_bytes == 2048
+
+
 def test_finalize_nonzero_exit_with_complete_file_is_completed(ctx, tmp_path):
     prefix = "2026-11-18_08-23-58 - YouTube - X - "
     active, output_dir, log_path = _make_active(ctx, tmp_path, prefix)

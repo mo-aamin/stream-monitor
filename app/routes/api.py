@@ -49,6 +49,13 @@ class RecordingFileResponse(FileResponse):
     chunk_size = 1024 * 1024
 
 
+def _delete_if_exists(path: Path) -> bool:
+    if not path.exists():
+        return False
+    path.unlink()
+    return True
+
+
 def _ctx(request: Request):
     return request.app.state.ctx
 
@@ -392,14 +399,14 @@ async def delete_recording(request: Request, recording_id: int):
     file_deleted = False
     file_error: str | None = None
     if delete_file and recording.get("filepath"):
-        file_path = Path(recording["filepath"]).resolve()
-        recordings_dir = Path(ctx.config.recordings_dir).resolve()
+        # resolve() and unlink() hit the recordings share, which can be slow
+        # while it is busy; keep them off the event loop.
+        file_path = await asyncio.to_thread(Path(recording["filepath"]).resolve)
+        recordings_dir = await asyncio.to_thread(Path(ctx.config.recordings_dir).resolve)
         if not file_path.is_relative_to(recordings_dir):
             raise HTTPException(400, "Refusing to delete a file outside the recordings directory.")
         try:
-            if file_path.exists():
-                file_path.unlink()
-                file_deleted = True
+            file_deleted = await asyncio.to_thread(_delete_if_exists, file_path)
         except OSError as exc:
             file_error = str(exc)
 
