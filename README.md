@@ -309,7 +309,6 @@ a `sha-…` tag or a digest instead.
   busy disk or SMB/NAS share. All file operations on the recordings folder now
   run in the background. Pages no longer read that folder; the size of an
   active recording is refreshed every few seconds and shown from a cache.
-- **yt-dlp updated to 2026.12.12.**
 
 ### v1.4 — 2026-12-06
 
