@@ -302,13 +302,18 @@ a `sha-…` tag or a digest instead.
 
 ## Changelog
 
+### v1.4.2 — 2026-12-15
+
+- **File sizes now match Finder and `ls -l`.** Sizes in the web UI are now
+  calculated with 1000 instead of 1024, so they no longer look smaller than the
+  actual file. Recordings themselves are unchanged.
+
 ### v1.4.1 — 2026-12-13
 
 - **Web UI stays responsive while recordings are finalized.** The web UI and
-  API no longer freeze while a recording is written, remuxed or finalized on a
-  busy disk or SMB/NAS share. All file operations on the recordings folder now
-  run in the background. Pages no longer read that folder; the size of an
-  active recording is refreshed every few seconds and shown from a cache.
+  API no longer freeze while a recording is finalized on a busy disk or SMB/NAS share.
+  All file operations on the recordings folder now run in the background. The size of
+  an active recording is refreshed every few seconds and shown from cache.
 
 ### v1.4 — 2026-12-06
 
