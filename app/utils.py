@@ -53,11 +53,11 @@ def human_size(size: int | float | None) -> str:
     if size <= 0:
         return "0 B"
     for unit in ("B", "KB", "MB", "GB", "TB"):
-        if size < 1024 or unit == "TB":
+        if size < 1000 or unit == "TB":
             if unit == "B":
                 return f"{int(size)} B"
             return f"{size:.1f} {unit}"
-        size /= 1024
+        size /= 1000
     return f"{size:.1f} TB"
 
 
