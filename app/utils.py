@@ -166,6 +166,25 @@ def tail_text(path: Path, max_bytes: int = 200_000) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+# Matches the start of an entry written by the formatter in app.main.
+_LOG_ENTRY_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} - ", re.MULTILINE)
+
+
+def recent_log_entries(text: str, limit: int = 200) -> str:
+    """Return the last ``limit`` application log entries, newest first.
+
+    Lines without a timestamp (tracebacks) stay with the entry above them.
+    Text before the first timestamp is an entry cut off by the tail read, so
+    it is dropped.
+    """
+    starts = [match.start() for match in _LOG_ENTRY_RE.finditer(text)]
+    if not starts:
+        return text
+    ends = starts[1:] + [len(text)]
+    entries = [text[start:end].rstrip() for start, end in zip(starts, ends)]
+    return "\n".join(reversed(entries[-limit:]))
+
+
 _CREDENTIALS_RE = re.compile(r"(?P<scheme>[a-z][a-z0-9+.-]*://)(?P<user>[^/@\s:]+):(?P<pw>[^/@\s]+)@")
 
 

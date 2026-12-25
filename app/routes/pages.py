@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Request
 
 from ..context import channel_display_status, render
-from ..utils import human_size, tail_text
+from ..utils import human_size, recent_log_entries, tail_text
 
 router = APIRouter()
 
@@ -145,6 +145,6 @@ async def logs_page(request: Request):
         "logs.html",
         page_title="Activity & Logs",
         events=ctx.db.list_events(limit=200),
-        app_log=tail_text(ctx.config.app_log_path, 180_000),
+        app_log=recent_log_entries(tail_text(ctx.config.app_log_path, 2_000_000)),
         recording_log_path=str(ctx.config.recording_log_dir),
     )
