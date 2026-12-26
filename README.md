@@ -304,9 +304,8 @@ a `sha-…` tag or a digest instead.
 
 ### v1.4.2 — 2026-12-15
 
-- **File sizes now match Finder and `ls -l`.** Sizes in the web UI are now
-  calculated with 1000 instead of 1024, so they no longer look smaller than the
-  actual file. Recordings themselves are unchanged.
+- **Change in how file sizes are calculated:** (1 GB = 1,000,000,000 bytes).
+- **Application log** now displays events in descending order.
 
 ### v1.4.1 — 2026-12-13
 
@@ -339,11 +338,7 @@ a `sha-…` tag or a digest instead.
 
 ### v1.3 — 2026-11-22
 
-- **New dark theme.** The web UI has a new flat dark look that replaces the
-  "Liquid Glass" theme: near-black backgrounds, simple grey panels, rounded
-  pill buttons and filter chips, and a red accent for live and recording
-  status. The blur and gradient effects are gone, which makes pages lighter
-  and easier to read.
+- **New dark theme.** The web UI has a new flat dark look.
 
 ### v1.2.3 — 2026-11-22
 

@@ -52,7 +52,7 @@
     <header class="panel-head">
       <div>
         <h2>Application log</h2>
-        <p class="panel-sub"><code>{{ app_log_path }}</code></p>
+        <p class="panel-sub"><code>{{ app_log_path }}</code> - Only the last 200 entries from the log file are shown, newest first.</p>
       </div>
     </header>
     <pre class="log-view tall">{{ app_log or 'Log file is empty.' }}</pre>
