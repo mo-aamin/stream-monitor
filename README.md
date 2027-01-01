@@ -43,6 +43,10 @@ Click any image to see it full size.
 
 <a href="screenshots/screenshot3.png"><img src="screenshots/screenshot3.png" alt="Recordings page with recording history and filters" width="720"></a>
 
+**Video & Chat playback:** watch a recording with its saved chat in sync beside the video.
+
+<a href="screenshots/screenshot6.png"><img src="screenshots/screenshot6.png" alt="Recording playback with chat replay beside the video" width="720"></a>
+
 **Activity & Logs:** channel checks, settings changes and the application log.
 
 <a href="screenshots/screenshot4.png"><img src="screenshots/screenshot4.png" alt="Activity and application log page" width="720"></a>
