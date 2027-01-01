@@ -19,6 +19,7 @@ from .config import AppConfig, load_config
 from .context import STATIC_DIR, build_context, render
 from .routes import api as api_routes
 from .routes import pages as page_routes
+from .services.chat import EMOTE_HOSTS
 from .services.maintenance import Maintenance
 
 logger = logging.getLogger("streammonitor")
@@ -39,7 +40,8 @@ class HealthCheckAccessFilter(logging.Filter):
                 status = int(args[4])
             except (TypeError, ValueError):
                 return True
-            if path == "/healthz" and status < 400:
+            # Somebody watching live asks for video every couple of seconds.
+            if (path == "/healthz" or path.startswith("/api/live/")) and status < 400:
                 return False
         return True
 
@@ -79,6 +81,10 @@ def configure_logging(config: AppConfig) -> None:
     root._streammonitor_configured = True  # type: ignore[attr-defined]
 
 
+# Chat replay shows the platforms' own emotes, loaded from their servers.
+_EMOTE_SOURCES = " ".join(f"https://{host}" for host in EMOTE_HOSTS)
+
+
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         response = await call_next(request)
@@ -87,7 +93,10 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault(
             "Content-Security-Policy",
-            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+            f"default-src 'self'; img-src 'self' data: {_EMOTE_SOURCES}; style-src 'self' 'unsafe-inline'; "
+            # blob: is how the live player hands its video to the browser, and
+            # data: an empty subtitle track it uses.
+            "media-src 'self' blob: data:; worker-src 'self' blob:; "
             "script-src 'self'; connect-src 'self'; base-uri 'none'; "
             "form-action 'self'; frame-ancestors 'none'",
         )
@@ -95,7 +104,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 
 
 class SelectiveGZipMiddleware:
-    """GZip everything except recording video streams.
+    """GZip everything except video, recorded or live.
 
     Compressing video wastes CPU and breaks HTTP Range (206) responses, which
     the player relies on to seek through multi-gigabyte files.
@@ -107,13 +116,14 @@ class SelectiveGZipMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         path = scope.get("path", "") if scope["type"] == "http" else ""
-        if path.startswith("/api/recordings/") and path.endswith("/video"):
+        recording = path.startswith("/api/recordings/") and path.endswith("/video")
+        if recording or (path.startswith("/api/live/") and "/s/" in path):
             await self.app(scope, receive, send)
         else:
             await self.gzip(scope, receive, send)
 
 
-def create_app(config: AppConfig | None = None, *, start_monitor: bool | None = None) -> FastAPI:
+def create_app(config: AppConfig | None = None, *, start_monitor: bool = True) -> FastAPI:
     app_config = config or load_config()
 
     @asynccontextmanager
@@ -129,15 +139,13 @@ def create_app(config: AppConfig | None = None, *, start_monitor: bool | None = 
                 f"Marked {orphaned} recording(s) as interrupted after application restart",
             )
             logger.warning("Marked %s interrupted recording(s) from a previous run", orphaned)
-        should_start = app_config.monitor_autostart if start_monitor is None else start_monitor
-        if should_start:
+        ctx.live.start()
+        if start_monitor:  # only tests go without
             ctx.monitor.start()
         maintenance = Maintenance(
             app_config, ctx.db, ctx.settings, ctx.monitor.active_recording_ids
         )
-        # Housekeeping runs even when MONITOR_AUTOSTART is off; only an
-        # explicit start_monitor=False (used by tests) disables it.
-        if start_monitor is not False:
+        if start_monitor:
             maintenance.start()
         logger.info(
             "%s v%s started (data=%s, recordings=%s)",
@@ -150,6 +158,7 @@ def create_app(config: AppConfig | None = None, *, start_monitor: bool | None = 
             yield
         finally:
             await maintenance.shutdown()
+            await ctx.live.shutdown()
             await ctx.monitor.shutdown()
 
     app = FastAPI(

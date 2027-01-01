@@ -5,10 +5,10 @@
 {% block actions %}
   <label class="auto-refresh"><input type="checkbox" data-auto-refresh> Auto refresh</label>
   <button class="btn ghost" type="button" data-action="monitor-toggle">
-    {% if monitor_state.state == 'running' %}
-      <svg class="icon"><use href="#i-pause"/></svg> Pause monitor
+    {% if monitor_state.recording_enabled %}
+      <svg class="icon"><use href="#i-stop"/></svg> Stop auto-recording
     {% else %}
-      <svg class="icon"><use href="#i-play"/></svg> Resume monitor
+      <svg class="icon"><use href="#i-play"/></svg> Start auto-recording
     {% endif %}
   </button>
   <button class="btn primary" type="button" data-action="check-all">
@@ -55,11 +55,9 @@
         <h2>Live &amp; recording</h2>
         <p class="panel-sub">
           {% if monitor_state.state == 'running' %}
-            Next check in up to {{ monitor_state.check_interval }}s
-          {% elif monitor_state.state == 'paused' %}
-            Monitoring is paused — manual checks still work
+            Next check in up to {{ monitor_state.check_interval }}s{% if not monitor_state.recording_enabled %} · Auto-recording is off{% endif %}
           {% else %}
-            Monitor is stopped
+            Channel checks are stopped
           {% endif %}
         </p>
       </div>
@@ -88,6 +86,7 @@
             · {{ active.size_human }}
           {% else %}
             Detected <time data-ts="{{ channel.last_live_at }}">{{ channel.last_live_at|reltime }}</time>
+            {% if item.left_alone and monitor_state.recording_enabled %}· You stopped recording this stream{% endif %}
           {% endif %}
         </p>
         <div class="live-actions">
@@ -103,9 +102,11 @@
               <svg class="icon"><use href="#i-refresh"/></svg> Check now
             </button>
           {% endif %}
-          <a class="btn ghost sm" href="{{ channel.url }}" target="_blank" rel="noopener noreferrer">
-            <svg class="icon"><use href="#i-external"/></svg> Open
-          </a>
+          <button class="btn ghost sm" type="button" data-action="watch-live" data-id="{{ channel.id }}"
+                  data-url="{{ channel.url }}" data-platform="{{ platform_label(channel.platform) }}"
+                  data-title="{{ channel.name or channel.identifier }}">
+            <svg class="icon"><use href="#i-watch"/></svg> Watch
+          </button>
         </div>
       </article>
       {% endfor %}
@@ -174,7 +175,7 @@
   </div>
   {% else %}
   <div class="empty-state small">
-    <p>No recordings yet. When a monitored channel goes live it will be recorded automatically.</p>
+    <p>No recordings yet. {% if monitor_state.recording_enabled %}When a monitored channel goes live it will be recorded automatically.{% else %}Start auto-recording to record channels when they go live.{% endif %}</p>
   </div>
   {% endif %}
 </section>
@@ -203,4 +204,5 @@
   <div class="empty-state small"><p>No activity yet.</p></div>
   {% endif %}
 </section>
+{% include "_player.html" %}
 {% endblock %}

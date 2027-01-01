@@ -7,9 +7,9 @@
 
 Stream Monitor monitors YouTube, Twitch, Kick, and Rumble channels for live streams and automatically records them. Channels are checked every 60 seconds for live streams. When a live stream is detected, recording begins, and the video is saved to a directory of your choice, either locally or remotely (SMB).
 
-The application is specifically designed to handle remote (SMB) storage reliably by allowing up to 60 minutes for recordings to complete, remux, and finalize before considering the process finished.
+You're able to playback recorded streams with chat replay and files are streamed with HTTP Range requests, so multi-gigabyte recordings on a NAS/SMB mount start quickly and seek without downloading the whole file.
 
-You're able to playback streams recorded and files are streamed with HTTP Range requests, so multi-gigabyte recordings on a NAS/SMB mount start quickly and seek without downloading the whole file.
+The application is specifically designed to handle remote (SMB) storage reliably by allowing up to 60 minutes for recordings to complete, remux, and finalize before considering the process finished.
 
 Built with FastAPI, SQLite, yt-dlp, FFmpeg and Deno.
 
@@ -19,6 +19,8 @@ Built with FastAPI, SQLite, yt-dlp, FFmpeg and Deno.
 
 - **Set and forget:** add a channel once, and every live stream is recorded automatically.
 - **Four platforms:** YouTube, Twitch, Kick and Rumble.
+- **Chat replay:** live chat is saved with each recording and plays back beside the video.
+- **Watch live:** play any channel's live stream, with its chat, without leaving the app.
 - **Everything bundled:** FFmpeg, Deno, yt-dlp and `curl-cffi` come in the image.
 - **Web UI:** dashboard, channels, recording history, video playback, and settings.
 - **Multi-architecture:** runs natively on `linux/amd64` and `linux/arm64`.
@@ -40,6 +42,10 @@ Click any image to see it full size.
 **Recordings:** video playback and history with status, duration, size, filters and actions.
 
 <a href="screenshots/screenshot3.png"><img src="screenshots/screenshot3.png" alt="Recordings page with recording history and filters" width="720"></a>
+
+**Video & Chat playback:** watch a recording with its saved chat in sync beside the video.
+
+<a href="screenshots/screenshot6.png"><img src="screenshots/screenshot6.png" alt="Recording playback with chat replay beside the video" width="720"></a>
 
 **Activity & Logs:** channel checks, settings changes and the application log.
 
@@ -178,6 +184,7 @@ for the GitHub workflow.
 | --- | --- | --- |
 | `/opt/stream-monitor/data` | `/data` | SQLite database, application log, per-recording yt-dlp logs |
 | `/opt/stream-monitor/recordings` | `/recordings` | Recorded video files |
+| `/opt/stream-monitor/recordings/captions` | `/recordings/captions` | Chat replay files |
 
 **Logs have size limits.** The application log (`app.log`) rotates at 2 MB and
 keeps 3 older copies. Each per-recording yt-dlp log is capped at 10 MB and
@@ -202,7 +209,7 @@ Set these environment variables in the Compose file:
 | --- | --- | --- |
 | `TZ` | `UTC` | Timezone for UI timestamps and recording filenames. |
 | `PUID` / `PGID` | `1000` | Runtime user/group for the mounted folders. |
-| `MONITOR_AUTOSTART` | `true` | Start the monitor loop when the container starts. |
+| `MONITOR_AUTOSTART` | `true` | No longer used. Channels are always checked, and auto-recording stays as you last set it. |
 | `LOG_LEVEL` | `INFO` | Application log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 | `DATA_DIR` | `/data` | Database and log location inside the container. |
 | `RECORDINGS_DIR` | `/recordings` | Recording location inside the container. |
@@ -248,6 +255,47 @@ quickly and seek without downloading the whole file. Nothing is transcoded, so
 only formats the browser can decode will play. The default MP4 (H.264/AAC)
 output plays everywhere. MKV, MPEG-TS, or VP9/AV1 (in Safari) show a "can't be
 played" message; open those from the `recordings` folder in a desktop player.
+
+**Chat replay:** live chat is recorded for every channel and shown to the right
+of the video, in step with play, pause and seek. Turn it off under
+**Settings → Record chat**.
+
+- Chat is saved in the `captions` folder inside your recordings folder, as
+  `captions/<video name>.chat.jsonl`, one message per line.
+- **Delete** on the Recordings page removes the entry, the video and its captions
+  together.
+- Chat can only be captured while a stream is live, so recordings made before
+  this feature have none.
+- Use **−** / **+** above the chat if it runs ahead of or behind the video. The
+  correction is saved for that recording.
+- YouTube only offers "Top chat" for live streams, which leaves out some
+  messages. With "live from start", chat from before the recording began is
+  mostly missing.
+- Emotes are loaded from each platform's servers during playback and show as
+  text when offline. BTTV, 7TV and FFZ emotes always show as text.
+- The browser's own fullscreen button shows the video without chat.
+- Kick and Rumble have no official way to read chat, so a change on their side
+  can stop it. The video is still recorded, and Activity shows a warning.
+
+---
+
+## Watch live
+
+**Watch** on a live card (Dashboard), or the screen icon on the Channels page,
+plays the stream inside the app with its live chat beside it. This works whether
+or not the channel is being recorded, and while auto-recording is off. Watching
+never starts, stops or changes a recording, and saves nothing.
+
+- Pick a size under **Quality**, or leave it on **Auto**.
+- Chat is held back to match the video, which runs several seconds behind. On
+  Twitch and Kick the first messages therefore take a few seconds to appear.
+- The video passes through your server, so it uses the server's internet
+  connection: about 2–8 Mbit/s for each person watching.
+- Twitch may put its ads in the video, as on its own site.
+- **Open on …** in the overlay opens the stream on the platform's site.
+
+The player is [hls.js](https://github.com/video-dev/hls.js) 1.7.5 (Apache-2.0),
+included in `app/static/vendor`.
 
 ---
 
@@ -301,6 +349,17 @@ a `sha-…` tag or a digest instead.
 ---
 
 ## Changelog
+
+### v1.5 — 2026-12-31
+
+- **Chat replay.** Live chat from YouTube, Twitch, Kick and Rumble is now saved
+  with each recording. When you play the recording, the chat appears beside the
+  video and follows along as you pause or skip.
+- **Watch live in the app.** Press **Watch** on a live channel to see the stream
+  and its chat right in Stream Monitor, with no need to open the platform's site.
+- **Channels are always checked.** Live channels show up to watch even when you
+  aren't recording. The button on the Dashboard now only turns auto-recording on
+  or off.
 
 ### v1.4.2 — 2026-12-15
 

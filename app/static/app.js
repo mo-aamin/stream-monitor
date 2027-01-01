@@ -312,9 +312,535 @@
     const video = $("#player-video");
     if (!video) return;
     video.pause();
+    closeChat();
+    closeLive();
     // Dropping the source and reloading aborts any in-flight range request.
     video.removeAttribute("src");
     video.load();
+  }
+
+  /* ------------------------------------------------------------- chat replay */
+  // Chat follows the video clock: messages are fetched in windows around the
+  // playback position and appended as their time comes.
+  const CHAT_WINDOW = 120000; // ms fetched at a time
+  const CHAT_AHEAD = 45000; // fetch the next window this long before it is needed
+  const CHAT_CONTEXT = 60; // earlier messages shown after opening or seeking
+  const CHAT_KEEP = 250; // messages kept on the page
+  const CHAT_KEEP_SCROLLED = 2000; // the same while the user is reading back
+
+  const chat = {
+    id: null, // recording whose chat is shown
+    run: 0, // increases on every seek/open/close so late responses are ignored
+    queue: [], // fetched messages that are not due yet
+    clock: 0, // chat time up to which messages have been shown
+    loadedTo: 0,
+    loading: false,
+    retryAt: 0,
+    offset: 0,
+    follow: true,
+    timer: null,
+  };
+
+  const chatHidden = () => {
+    try {
+      return window.localStorage.getItem("chat-hidden") === "1";
+    } catch (_) {
+      return false;
+    }
+  };
+
+  function chatTime() {
+    const video = $("#player-video");
+    return Math.round((video ? video.currentTime : 0) * 1000) - chat.offset;
+  }
+
+  // Lighten dark name colours so they stay readable on the dark panel.
+  function readableColor(hex) {
+    const rgb = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+    const light = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255;
+    const mix = light < 0.5 ? (0.5 - light) / (1 - light) : 0;
+    return `rgb(${rgb.map((v) => Math.round(v + (255 - v) * mix)).join(", ")})`;
+  }
+
+  // Names without a colour get a steady one of their own.
+  function nameColor(message) {
+    if (/^#[0-9a-f]{6}$/i.test(message.c || "")) return readableColor(message.c);
+    let hash = 0;
+    for (const char of message.u || "") hash = (hash * 31 + char.codePointAt(0)) % 360;
+    return `hsl(${hash}, 70%, 70%)`;
+  }
+
+  // Only text nodes and <img> are created here; chat is never parsed as HTML.
+  function chatRow(message) {
+    const row = document.createElement("p");
+    row.className = `chat-message${message.k ? ` chat-${message.k === "paid" ? "paid" : "notice"}` : ""}`;
+    const name = document.createElement("span");
+    name.className = "chat-name";
+    name.textContent = message.u || "";
+    name.style.color = nameColor(message);
+    row.append(name, " ");
+    if (message.a) {
+      const amount = document.createElement("span");
+      amount.className = "chat-amount";
+      amount.textContent = message.a;
+      row.append(amount, " ");
+    }
+    (message.m || []).forEach((part) => {
+      if (typeof part === "string") {
+        row.append(part);
+        return;
+      }
+      const image = document.createElement("img");
+      image.className = "chat-emote";
+      image.alt = part.e;
+      image.title = part.e;
+      image.decoding = "async";
+      image.addEventListener("error", () => image.replaceWith(part.e), { once: true });
+      image.src = part.i;
+      row.append(image);
+    });
+    return row;
+  }
+
+  function setChatFollow(follow) {
+    chat.follow = follow;
+    $("#chat-resume")?.classList.toggle("hidden", follow);
+    const list = $("#chat-list");
+    if (follow && list) list.scrollTop = list.scrollHeight;
+  }
+
+  function showChatNote(text) {
+    const list = $("#chat-list");
+    if (!list) return;
+    const note = document.createElement("p");
+    note.className = "chat-note";
+    note.textContent = text;
+    list.replaceChildren(note);
+  }
+
+  function appendChat(messages) {
+    const list = $("#chat-list");
+    if (!list || !messages.length) return;
+    $(".chat-note", list)?.remove();
+    const rows = document.createDocumentFragment();
+    messages.slice(-CHAT_KEEP).forEach((message) => rows.append(chatRow(message)));
+    list.append(rows);
+    const keep = chat.follow ? CHAT_KEEP : CHAT_KEEP_SCROLLED;
+    while (list.childElementCount > keep) list.firstElementChild.remove();
+    if (chat.follow) list.scrollTop = list.scrollHeight;
+  }
+
+  async function loadChat(from, context) {
+    const run = chat.run;
+    chat.loading = true;
+    try {
+      const data = await api(
+        `/api/recordings/${encodeURIComponent(chat.id)}/chat?from=${from}&to=${from + CHAT_WINDOW}&context=${context}`
+      );
+      if (run !== chat.run) return;
+      chat.queue.push(...data.messages);
+      chat.loadedTo = data.to;
+      if (context) showChatNote("No messages yet.");
+    } catch (error) {
+      if (run !== chat.run) return;
+      chat.retryAt = Date.now() + 5000;
+      if (context) showChatNote(error.message);
+    } finally {
+      if (run === chat.run) chat.loading = false;
+    }
+    if (run === chat.run) tickChat();
+  }
+
+  // Start over at the current position (after opening, seeking or re-timing).
+  function resetChat() {
+    if (!chat.id) return;
+    chat.run += 1;
+    chat.queue = [];
+    chat.clock = chatTime();
+    chat.loadedTo = null;
+    chat.retryAt = 0;
+    setChatFollow(true);
+    loadChat(chat.clock, CHAT_CONTEXT);
+  }
+
+  function tickChat() {
+    if (!chat.id) return;
+    const now = chatTime();
+    // The clock only runs forward; anything else is a seek.
+    if (now < chat.clock - 250 || now > chat.clock + 15000) {
+      resetChat();
+      return;
+    }
+    chat.clock = Math.max(chat.clock, now);
+    let due = 0;
+    while (due < chat.queue.length && chat.queue[due].o <= now) due += 1;
+    if (due) appendChat(chat.queue.splice(0, due));
+    if (chat.loading || Date.now() < chat.retryAt) return;
+    if (chat.loadedTo === null) loadChat(chat.clock, CHAT_CONTEXT);
+    else if (chat.loadedTo - now < CHAT_AHEAD) loadChat(chat.loadedTo, 0);
+  }
+
+  function showOffset() {
+    const output = $("#chat-offset");
+    const seconds = chat.offset / 1000;
+    if (output) output.textContent = `${seconds > 0 ? "+" : seconds < 0 ? "−" : ""}${Math.abs(seconds)} s`;
+  }
+
+  function layoutChat() {
+    const dialog = $("#player-dialog");
+    const available = Boolean(dialog && dialog.dataset.chat);
+    const visible = available && !chatHidden();
+    dialog?.classList.toggle("with-chat", visible);
+    $("#chat-panel")?.classList.toggle("hidden", !visible);
+    const toggle = $("#chat-toggle");
+    if (toggle) {
+      toggle.classList.toggle("hidden", !available);
+      toggle.title = visible ? "Hide chat" : "Show chat";
+      toggle.setAttribute("aria-label", toggle.title);
+      toggle.setAttribute("aria-expanded", String(visible));
+    }
+    return visible;
+  }
+
+  async function openChat() {
+    closeChat();
+    const dialog = $("#player-dialog");
+    if (!layoutChat()) return;
+    if (live.channel) {
+      openLiveChat();
+      return;
+    }
+    const run = chat.run;
+    showChatNote("Loading chat…");
+    try {
+      // Learn this recording's saved timing before placing any messages.
+      const data = await api(`/api/recordings/${encodeURIComponent(dialog.dataset.chat)}/chat?from=0&to=0`);
+      if (run !== chat.run) return;
+      chat.offset = data.offset_ms || 0;
+    } catch (error) {
+      if (run === chat.run) showChatNote(error.message);
+      return;
+    }
+    showOffset();
+    chat.id = dialog.dataset.chat;
+    resetChat();
+    chat.timer = window.setInterval(tickChat, 250);
+  }
+
+  function closeChat() {
+    window.clearInterval(chat.timer);
+    window.clearInterval(live.chatTimer);
+    live.queue = [];
+    live.cursor = "";
+    chat.run += 1;
+    chat.id = null;
+    chat.queue = [];
+    chat.loading = false;
+    $("#chat-list")?.replaceChildren();
+    $("#chat-resume")?.classList.add("hidden");
+  }
+
+  function setupChat() {
+    const list = $("#chat-list");
+    if (!list) return;
+    let size = "";
+    list.addEventListener("scroll", () => {
+      // A resize also moves the scroll position; that isn't the user reading back.
+      if (size !== `${list.clientWidth}x${list.clientHeight}`) return;
+      const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+      if (atEnd !== chat.follow) {
+        chat.follow = atEnd;
+        $("#chat-resume")?.classList.toggle("hidden", atEnd);
+      }
+    });
+    // Emotes load after their row was added and can make it taller.
+    list.addEventListener("load", () => {
+      if (chat.follow) list.scrollTop = list.scrollHeight;
+    }, true);
+    // Keep the newest message in view when the panel changes size.
+    new ResizeObserver(() => {
+      size = `${list.clientWidth}x${list.clientHeight}`;
+      if (chat.follow) list.scrollTop = list.scrollHeight;
+    }).observe(list);
+    $("#player-video")?.addEventListener("seeked", tickChat);
+  }
+
+  /* ------------------------------------------------------------- watch live */
+  // The server passes the stream on as HLS. hls.js plays it where the browser
+  // can't do so itself, and is only loaded when somebody watches.
+  const LIVE_POLL = 1500; // ms between requests for new chat messages
+  const LIVE_DELAY = 10000; // ms behind live, when the stream doesn't say
+  const LIVE_RESTARTS = 4; // in a row, before giving up
+
+  const live = {
+    channel: null, // the button's data while a live stream is shown
+    viewer: "", // this player's ID on the server
+    run: 0, // increases on every open/close so late responses are ignored
+    hls: null,
+    quality: "", // chosen size, or "" for automatic
+    restarts: 0,
+    startedAt: 0,
+    mediaErrors: 0,
+    retryTimer: null,
+    queue: [], // chat messages that are ahead of the video
+    cursor: "",
+    chatTimer: null,
+    chatBusy: false,
+    chatNextAt: 0,
+  };
+
+  let hlsScript = null;
+  function loadHls() {
+    if (!hlsScript) {
+      hlsScript = new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = "/static/vendor/hls.light.min.js?v=1.7.5";
+        script.onload = () => resolve(window.Hls);
+        script.onerror = () => {
+          hlsScript = null;
+          script.remove();
+          reject(new Error("The live player could not be loaded."));
+        };
+        document.head.append(script);
+      });
+    }
+    return hlsScript;
+  }
+
+  // Switch the overlay between recordings (null) and a live channel.
+  function layoutLive(channel) {
+    live.channel = channel;
+    $("#player-dialog")?.classList.toggle("live", Boolean(channel));
+    $("#player-eyebrow").textContent = channel ? `Live · ${channel.platform}` : "Playback";
+    $("#chat-title").textContent = channel ? "Live chat" : "Chat replay";
+    $("#chat-panel").setAttribute("aria-label", channel ? "Live chat" : "Chat replay");
+    $("#chat-sync").classList.toggle("hidden", Boolean(channel));
+    $("#live-quality-field").classList.add("hidden");
+    $("#player-wait").classList.add("hidden");
+    const link = $("#live-link");
+    link.classList.toggle("hidden", !channel);
+    if (channel) {
+      link.href = channel.url;
+      $("#live-link-text").textContent = `Open on ${channel.platform}`;
+    }
+  }
+
+  function showLiveNote(text) {
+    const note = $("#player-wait");
+    note.textContent = text || "";
+    note.classList.toggle("hidden", !text);
+  }
+
+  // The stream can't be shown (any more): say why instead of the video.
+  function failLive(message) {
+    endLive();
+    closeChat();
+    const dialog = $("#player-dialog");
+    dialog.dataset.chat = "";
+    layoutChat();
+    showLiveNote("");
+    $("#live-quality-field").classList.add("hidden");
+    $("#player-video").classList.add("hidden");
+    const errorBox = $("#player-error");
+    errorBox.textContent = message;
+    errorBox.classList.remove("hidden");
+  }
+
+  // Let go of the stream, here and on the server.
+  function endLive() {
+    live.run += 1;
+    window.clearTimeout(live.retryTimer);
+    live.hls?.destroy();
+    live.hls = null;
+    if (live.viewer) navigator.sendBeacon(`/api/live/${live.viewer}/close`);
+    live.viewer = "";
+  }
+
+  function closeLive() {
+    if (!live.channel) return;
+    endLive();
+    layoutLive(null);
+  }
+
+  function openLive(button) {
+    const dialog = $("#player-dialog");
+    const video = $("#player-video");
+    if (!dialog || !video) return;
+    const { id, url, platform, title } = button.dataset;
+    layoutLive({ id, url, platform, title });
+    Object.assign(live, { quality: "", restarts: 0, mediaErrors: 0 });
+    $("#player-dialog-title").textContent = title;
+    $("#player-error").classList.add("hidden");
+    video.classList.remove("hidden");
+    dialog.dataset.filename = "";
+    dialog.dataset.chat = "";
+    layoutChat();
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
+    startLive();
+  }
+
+  async function startLive() {
+    endLive();
+    const run = live.run;
+    const { id, title } = live.channel;
+    const dialog = $("#player-dialog");
+    showLiveNote(live.restarts ? "Reconnecting to the stream…" : "Connecting to the stream…");
+    let data;
+    let Hls = null;
+    try {
+      data = await api(`/api/channels/${encodeURIComponent(id)}/live`, { method: "POST" });
+      if (run === live.run) Hls = await loadHls();
+    } catch (error) {
+      if (run === live.run) failLive(error.message);
+      else if (data) navigator.sendBeacon(`/api/live/${data.id}/close`);
+      return;
+    }
+    if (run !== live.run) {
+      // Closed while the server was still looking for the stream.
+      navigator.sendBeacon(`/api/live/${data.id}/close`);
+      return;
+    }
+    live.viewer = data.id;
+    live.startedAt = Date.now();
+    $("#player-dialog-title").textContent = [data.channel_name || title, data.title].filter(Boolean).join(" — ");
+    const video = $("#player-video");
+    if (Hls.isSupported()) playWithHls(Hls, video, data);
+    else if (video.canPlayType("application/vnd.apple.mpegurl")) video.src = data.playlist;
+    else {
+      failLive("This browser can't play live streams.");
+      return;
+    }
+    video.play().catch(() => {
+      /* autoplay may be blocked; the controls remain available */
+    });
+    const chatOpen = Boolean(dialog.dataset.chat);
+    dialog.dataset.chat = "live";
+    if (!chatOpen) openChat();
+  }
+
+  function playWithHls(Hls, video, data) {
+    const hls = new Hls({
+      lowLatencyMode: false,
+      liveSyncDurationCount: 3,
+      liveMaxLatencyDurationCount: 15,
+      backBufferLength: 60,
+      capLevelToPlayerSize: true,
+    });
+    live.hls = hls;
+    hls.on(Hls.Events.MANIFEST_PARSED, () => showQualities(hls, data.qualities));
+    hls.on(Hls.Events.ERROR, (_, error) => {
+      if (live.hls !== hls || !error.fatal) return;
+      if (error.response?.code === 410) {
+        failLive("The stream has ended.");
+      } else if (error.type === Hls.ErrorTypes.MEDIA_ERROR && live.mediaErrors < 3) {
+        live.mediaErrors += 1;
+        hls.recoverMediaError();
+      } else {
+        restartLive();
+      }
+    });
+    hls.loadSource(data.playlist);
+    hls.attachMedia(video);
+  }
+
+  function restartLive() {
+    if (!live.channel) return;
+    if (Date.now() - live.startedAt > 60000) live.restarts = 0;
+    if (live.restarts >= LIVE_RESTARTS) {
+      failLive("The stream stopped and could not be reached again.");
+      return;
+    }
+    live.restarts += 1;
+    endLive();
+    showLiveNote("Reconnecting to the stream…");
+    live.retryTimer = window.setTimeout(startLive, 2000 * live.restarts);
+  }
+
+  function showQualities(hls, qualities) {
+    const select = $("#live-quality");
+    const option = (value, text) => {
+      const item = document.createElement("option");
+      item.value = value;
+      item.textContent = text;
+      return item;
+    };
+    select.replaceChildren(option("", "Auto"), ...qualities.map((item) => option(item.key, item.key)));
+    select.value = live.quality;
+    if (select.selectedIndex < 0) select.value = live.quality = "";
+    if (live.quality) setQuality(hls);
+    $("#live-quality-field").classList.toggle("hidden", qualities.length < 2);
+  }
+
+  function setQuality(hls) {
+    // -1, also when the size isn't found, is automatic.
+    hls.nextLevel = live.quality ? hls.levels.findIndex((item) => item.name === live.quality) : -1;
+  }
+
+  // When the picture on screen was broadcast, as Unix time in milliseconds.
+  function liveClock() {
+    const video = $("#player-video");
+    let shown = live.hls?.playingDate?.getTime();
+    if (!shown && !live.hls && typeof video.getStartDate === "function") {
+      shown = video.getStartDate().getTime() + video.currentTime * 1000;
+    }
+    return shown || Date.now() - LIVE_DELAY;
+  }
+
+  function openLiveChat() {
+    showChatNote("Connecting to chat…");
+    setChatFollow(true);
+    live.chatBusy = false;
+    live.chatNextAt = 0;
+    live.chatTimer = window.setInterval(tickLiveChat, 250);
+  }
+
+  async function tickLiveChat() {
+    const now = liveClock();
+    let due = 0;
+    while (due < live.queue.length && live.queue[due].t <= now) due += 1;
+    if (due) appendChat(live.queue.splice(0, due));
+    if (live.chatBusy || !live.viewer || Date.now() < live.chatNextAt) return;
+    const run = chat.run;
+    live.chatBusy = true;
+    let wait = LIVE_POLL;
+    try {
+      const data = await api(`/api/live/${live.viewer}/chat?cursor=${encodeURIComponent(live.cursor)}`);
+      if (run !== chat.run) return;
+      live.cursor = data.cursor;
+      live.queue.push(...data.messages);
+      const note = $("#chat-list .chat-note");
+      if (note) {
+        if (data.unavailable) note.textContent = "This stream has no chat.";
+        else if (data.connected) note.textContent = "Connected. New messages appear here in step with the video.";
+      }
+    } catch (_) {
+      wait = 5000; // the video reports a lost connection
+    } finally {
+      if (run === chat.run) {
+        live.chatBusy = false;
+        live.chatNextAt = Date.now() + wait;
+      }
+    }
+  }
+
+  function setupLive() {
+    const video = $("#player-video");
+    if (!video) return;
+    $("#live-quality").addEventListener("change", (event) => {
+      live.quality = event.target.value;
+      if (live.hls) setQuality(live.hls);
+    });
+    video.addEventListener("playing", () => {
+      if (live.channel) showLiveNote("");
+    });
+    video.addEventListener("ended", () => {
+      if (live.channel) failLive("The stream has ended.");
+    });
+    // Leaving the page doesn't close the overlay first.
+    window.addEventListener("pagehide", () => {
+      if (live.channel) closeDialog($("#player-dialog"));
+    });
   }
 
   function closeDialog(dialog) {
@@ -335,11 +861,14 @@
       errorBox.textContent = "";
       errorBox.classList.add("hidden");
     }
+    layoutLive(null);
     dialog.dataset.filename = button.dataset.filename || "";
+    dialog.dataset.chat = button.dataset.chat ? button.dataset.id : "";
     video.classList.remove("hidden");
     video.src =`/api/recordings/${encodeURIComponent(button.dataset.id)}/video`;
     if (typeof dialog.showModal === "function") dialog.showModal();
     else dialog.setAttribute("open", "");
+    openChat();
     video.play().catch(() => {
       /* autoplay may be blocked; the controls remain available */
     });
@@ -356,6 +885,11 @@
       // An error fired after the source was cleared on close is expected.
       const src = video.getAttribute("src");
       if (!src || !errorBox) return;
+      if (live.channel) {
+        // hls.js reports its own errors; this is the browser's own live player.
+        if (!live.hls) restartLive();
+        return;
+      }
       const code = video.error ? video.error.code : 0;
       let message = PLAYER_ERRORS[code] || "This recording could not be played.";
       // The media element can't tell "file missing" from "unsupported format";
@@ -381,7 +915,7 @@
       setBusy(button, true);
       try {
         const data = await api("/api/monitor/toggle", { method: "POST" });
-        toast(`Monitoring ${data.monitor.enabled ? "resumed" : "paused"}.`, "success");
+        toast(`Auto-recording turned ${data.monitor.recording_enabled ? "on" : "off"}.`, "success");
         reloadSoon(300);
       } finally {
         setBusy(button, false);
@@ -478,17 +1012,17 @@
 
     "delete-recording": async (button) => {
       const id = button.dataset.id;
-      const deleteFile = button.dataset.file === "1";
       const name = button.dataset.name || "this recording";
-      const question = deleteFile
-        ? `Delete "${name}" and its video file?\n\nThis cannot be undone.`
-        : "Remove this entry from history?\n\nThe video file will be kept on disk.";
-      if (!window.confirm(question)) return;
+      const parts = ["its entry"];
+      if (button.dataset.video) parts.push("the video file");
+      if (button.dataset.chat) parts.push("the captions (chat)");
+      const last = parts.pop();
+      const list = parts.length ? `${parts.join(", ")} and ${last}` : last;
+      if (!window.confirm(`Delete "${name}"?\n\nThis deletes ${list}. It cannot be undone.`)) return;
       setBusy(button, true);
       try {
-        const suffix = deleteFile ? "?delete_file=1" : "";
-        const data = await api(`/api/recordings/${id}${suffix}`, { method: "DELETE" });
-        toast(data.message || "Recording deleted.", data.file_error ? "warning" : "success");
+        const data = await api(`/api/recordings/${id}`, { method: "DELETE" });
+        toast(data.message || "Recording deleted.", data.file_left ? "warning" : "success");
         reloadSoon(500);
       } finally {
         setBusy(button, false);
@@ -497,6 +1031,35 @@
 
     "play-recording": (button) => {
       openPlayer(button);
+    },
+
+    "watch-live": (button) => {
+      openLive(button);
+    },
+
+    "toggle-chat": () => {
+      try {
+        window.localStorage.setItem("chat-hidden", chatHidden() ? "0" : "1");
+      } catch (_) {
+        /* private mode: the choice can't be remembered */
+      }
+      openChat();
+    },
+
+    "chat-resume": () => {
+      setChatFollow(true);
+    },
+
+    "chat-sync": async (button) => {
+      if (!chat.id) return;
+      const limit = 600000;
+      chat.offset = Math.max(-limit, Math.min(limit, chat.offset + Number(button.dataset.step)));
+      showOffset();
+      resetChat();
+      await api(`/api/recordings/${encodeURIComponent(chat.id)}/chat-offset`, {
+        method: "POST",
+        body: { offset_ms: chat.offset },
+      });
     },
 
     "recording-log": async (button) => {
@@ -659,6 +1222,8 @@
     window.setInterval(updateTimes, 30000);
     loadVersions(false);
     setupPlayer();
+    setupChat();
+    setupLive();
     document.querySelectorAll("dialog.dialog").forEach((dialog) => {
       // A click on the backdrop targets the <dialog> element itself.
       dialog.addEventListener("click", (event) => {

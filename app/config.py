@@ -7,22 +7,18 @@ managed by :mod:`app.services.settings`.
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+logger = logging.getLogger("streammonitor.config")
+
 
 def _env(name: str, default: str) -> str:
     value = os.environ.get(name)
     return value if value is not None and value != "" else default
-
-
-def _env_bool(name: str, default: bool) -> bool:
-    value = os.environ.get(name)
-    if value is None or value == "":
-        return default
-    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _default_tool(name: str, fallback: str) -> str:
@@ -55,7 +51,6 @@ class AppConfig:
     port: int
     timezone: str
     log_level: str
-    monitor_autostart: bool
 
     @property
     def log_dir(self) -> Path:
@@ -68,6 +63,16 @@ class AppConfig:
     @property
     def recording_log_dir(self) -> Path:
         return self.log_dir / "recordings"
+
+    @property
+    def chat_dir(self) -> Path:
+        """Chat of recordings in progress; finished chat moves to captions_dir."""
+        return self.data_dir / "chat"
+
+    @property
+    def captions_dir(self) -> Path:
+        """Finished chat files, one per recording."""
+        return self.recordings_dir / "captions"
 
     @property
     def default_tools(self) -> dict[str, str]:
@@ -83,7 +88,13 @@ class AppConfig:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.recording_log_dir.mkdir(parents=True, exist_ok=True)
+        self.chat_dir.mkdir(parents=True, exist_ok=True)
         self.recordings_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self.captions_dir.mkdir(exist_ok=True)
+        except OSError:
+            # Not worth refusing to start: it is tried again for each recording.
+            logger.warning("Could not create %s", self.captions_dir, exc_info=True)
 
 
 def load_config() -> AppConfig:
@@ -111,5 +122,4 @@ def load_config() -> AppConfig:
         port=_parse_port(_env("APP_PORT", "8080")),
         timezone=timezone,
         log_level=_env("LOG_LEVEL", "INFO").upper(),
-        monitor_autostart=_env_bool("MONITOR_AUTOSTART", True),
     )

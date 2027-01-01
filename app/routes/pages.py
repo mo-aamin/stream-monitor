@@ -54,6 +54,7 @@ async def dashboard(request: Request):
                     "channel": channel,
                     "active": active_item,
                     "status": channel_display_status(channel, active_item),
+                    "left_alone": ctx.monitor.is_left_alone(channel["id"]),
                 }
             )
     live_channels.sort(key=lambda item: (item["active"] is None, item["channel"]["platform"]))

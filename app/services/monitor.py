@@ -20,6 +20,14 @@ import httpx
 from ..config import AppConfig
 from ..database import Database
 from ..utils import human_size, mask_credentials, utcnow, utcnow_iso
+from .chat import (
+    ChatRecorder,
+    finish_chat,
+    media_has_data,
+    recover_chats,
+    unfinished_chats,
+    youtube_first_segment_ms,
+)
 from .platforms import (
     extract_rumble_embed_url,
     NormalizedChannel,
@@ -28,7 +36,7 @@ from .platforms import (
     rumble_alternate_channel,
     rumble_live_page_url,
 )
-from .remux import ensure_playable
+from .remux import ensure_playable, probe_duration
 from .settings import SettingsService
 from .tools import ToolService
 from .ytdlp import (
@@ -79,6 +87,15 @@ _INTERMEDIATE_RE = re.compile(r"\.f\d+\.|-Frag\d+\.")
 # share that can stall for seconds while a large file is written or remuxed,
 # and touching it from the event loop would freeze the whole web UI.
 ACTIVE_REFRESH_INTERVAL = 5.0
+# How often to look for the first video data of a new recording. Chat replay is
+# timed from that moment, so this is how precise the timing is.
+MEDIA_START_POLL = 0.5
+MEDIA_START_TIMEOUT = 600.0
+# A live recording starts with video the platform had already buffered, so its
+# first frame is older than the moment it arrived (measured: 6-15 seconds).
+# Used when the recording's own value can't be measured.
+VIDEO_LEAD_DEFAULT = 8.0
+VIDEO_LEAD_MAX = 30.0
 
 
 def _is_complete_output(filepath: str | None, size: int | None) -> bool:
@@ -176,6 +193,7 @@ class CheckResult:
     message: str | None = None
     live_status: str | None = None
     live_started_at: float | None = None  # Unix time the stream went live, if known
+    formats: list[dict[str, Any]] = field(default_factory=list, repr=False)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -216,11 +234,21 @@ class ActiveRecording:
     finalized: bool = False
     refreshing: bool = False
     stop_task: asyncio.Task | None = None
+    chat: ChatRecorder | None = None
+    chat_start_ms: int | None = None
+    live_from_start: bool = False
+    video_id: str | None = None
+    ended_epoch: float | None = None
     output_tail: deque[str] = field(default_factory=lambda: deque(maxlen=200))
 
 
 class Monitor:
-    """Polls channels and supervises one yt-dlp process per recording."""
+    """Polls channels and supervises one yt-dlp process per recording.
+
+    Enabled channels are checked for as long as the app runs, so live ones can be
+    watched. The ``monitor_enabled`` setting (auto-recording in the UI) only
+    decides whether they are also recorded.
+    """
 
     def __init__(
         self,
@@ -249,6 +277,8 @@ class Monitor:
         self._channel_locks: dict[int, asyncio.Lock] = {}
         self._fail_cooldown: dict[int, float] = {}
         self._quick_retries: dict[int, int] = {}
+        # Streams (by video ID) whose recording the user stopped, per channel.
+        self._left_alone: dict[int, str] = {}
 
         self._last_run_at: str | None = None
         self._next_run_at: str | None = None
@@ -267,11 +297,15 @@ class Monitor:
     def state(self) -> str:
         if self._shutting_down:
             return "stopped"
-        if not self.loop_running:
-            return "stopped"
-        if not self._settings.typed()["monitor_enabled"]:
-            return "paused"
-        return "running"
+        return "running" if self.loop_running else "stopped"
+
+    @property
+    def recording_enabled(self) -> bool:
+        return bool(self._settings.typed()["monitor_enabled"])
+
+    def is_left_alone(self, channel_id: int) -> bool:
+        """True if the user stopped recording this channel's current stream."""
+        return channel_id in self._left_alone
 
     def active_recording_ids(self) -> set[int]:
         return set(self._active)
@@ -316,13 +350,15 @@ class Monitor:
             "size_human": human_size(size),
             "stop_requested": active.stop_requested,
             "finalizing": active.finalized,
+            "chat_messages": active.chat.count if active.chat else None,
         }
 
     def status(self) -> dict[str, Any]:
         cfg = self._settings.typed()
         return {
             "state": self.state,
-            "enabled": bool(cfg["monitor_enabled"]),
+            "recording_enabled": bool(cfg["monitor_enabled"]),
+            "enabled": bool(cfg["monitor_enabled"]),  # former name
             "loop_running": self.loop_running,
             "active_count": self.active_count,
             "active": self.active_recordings(),
@@ -345,6 +381,9 @@ class Monitor:
             self._files_task = asyncio.create_task(
                 self._files_loop(), name="streammonitor-files"
             )
+        if not self._active:
+            # Listed now, so files of recordings started from here on are left alone.
+            self._background(self._recover_chats(unfinished_chats(self._config.chat_dir)))
         logger.info("Monitor loop started")
 
     async def shutdown(self) -> None:
@@ -372,18 +411,23 @@ class Monitor:
         if self._wake_event is not None:
             self._wake_event.set()
 
-    async def pause(self) -> None:
-        self._settings.update({"monitor_enabled": False})
-        self._db.add_event("info", "monitor", "Monitoring paused")
-        self._next_run_at = None
-        self.wake()
+    def record_again(self, channel_id: int) -> None:
+        """Forget that the user stopped recording this channel's stream."""
+        self._left_alone.pop(channel_id, None)
 
-    async def resume(self) -> None:
-        if not self.loop_running:
-            self.start()
-        self._settings.update({"monitor_enabled": True})
-        self._db.add_event("info", "monitor", "Monitoring resumed")
-        self.wake()
+    def set_recording(self, enabled: bool) -> None:
+        """Turn auto-recording on or off. Recordings in progress carry on."""
+        self._settings.update({"monitor_enabled": enabled})
+        self.recording_switched(enabled)
+
+    def recording_switched(self, enabled: bool) -> None:
+        """Act on a change of the auto-recording setting."""
+        self._db.add_event(
+            "info", "monitor", f"Auto-recording turned {'on' if enabled else 'off'}"
+        )
+        if enabled:
+            self._left_alone.clear()
+            self.wake()  # record what is live right away
 
     # ------------------------------------------------------------------- loop
     async def _loop(self) -> None:
@@ -392,11 +436,6 @@ class Monitor:
         while not stop_event.is_set():
             try:
                 cfg = self._settings.typed()
-                if not cfg["monitor_enabled"]:
-                    self._next_run_at = None
-                    await self._wait(2.0)
-                    continue
-
                 self._last_run_at = utcnow_iso()
                 channels = self._db.list_channels(enabled_only=True)
                 to_check = [
@@ -522,6 +561,17 @@ class Monitor:
                 await self._maybe_record(channel, result)
             return result
 
+    async def look_up(self, channel: dict[str, Any]) -> CheckResult:
+        """Find a channel's live stream without recording it or changing its status."""
+        return await self._perform_check(channel)
+
+    def chat_of_channel(self, channel_id: int) -> ChatRecorder | None:
+        """The chat being recorded for a channel, if any."""
+        active = self._active.get(self._active_by_channel.get(channel_id, -1))
+        if active is None or active.finalized or active.stop_requested:
+            return None
+        return active.chat
+
     async def check_channel_now(self, channel_id: int) -> dict[str, Any] | None:
         channel = self._db.get_channel(channel_id)
         if channel is None:
@@ -537,11 +587,11 @@ class Monitor:
         result = await self._check_with_gate(channel, allow_record=True)
         return result.as_dict() if result else None
 
-    def schedule_check_all(self, *, allow_record: bool = True) -> int:
+    def schedule_check_all(self) -> int:
         if not self.loop_running:
             return 0
         channels = self._db.list_channels(enabled_only=True)
-        self._background(self._run_check_all(channels, allow_record=allow_record))
+        self._background(self._run_check_all(channels))
         return len(channels)
 
     def schedule_channel_check(self, channel_id: int) -> None:
@@ -556,17 +606,10 @@ class Monitor:
 
         self._background(runner())
 
-    async def _run_check_all(
-        self, channels: list[dict[str, Any]], *, allow_record: bool
-    ) -> None:
+    async def _run_check_all(self, channels: list[dict[str, Any]]) -> None:
         await asyncio.gather(
-            *(
-                self._check_with_gate(channel, allow_record=allow_record)
-                for channel in channels
-            ),
-            return_exceptions=True,
+            *(self._check_with_gate(channel) for channel in channels), return_exceptions=True
         )
-        self.wake()
 
     def _background(self, coroutine) -> None:
         task = asyncio.create_task(coroutine)
@@ -656,6 +699,7 @@ class Monitor:
                 url=metadata["webpage_url"] or check_url,
                 live_status=metadata.get("live_status"),
                 live_started_at=metadata.get("live_started_at"),
+                formats=metadata["formats"],
             )
 
         kind = classify_failure(stderr_text)
@@ -811,6 +855,7 @@ class Monitor:
         elif result.status == "offline":
             # The stream ended; the next one starts with a clean slate.
             self._reset_fail_state(channel_id)
+            self._left_alone.pop(channel_id, None)
             self._db.set_channel_status(
                 channel_id, "offline", error=result.message
             )
@@ -830,12 +875,15 @@ class Monitor:
 
     # --------------------------------------------------------------- recording
     async def _maybe_record(self, channel: dict[str, Any], result: CheckResult) -> None:
-        cfg = self._settings.typed()
-        if not cfg["monitor_enabled"] or not self.loop_running or self._shutting_down:
+        if not self.recording_enabled or not self.loop_running or self._shutting_down:
             return
         channel_id = int(channel["id"])
         if channel_id in self._active_by_channel:
             return
+        if channel_id in self._left_alone:
+            if self._left_alone[channel_id] == (result.video_id or ""):
+                return
+            del self._left_alone[channel_id]  # a new stream
         cooldown_until = self._fail_cooldown.get(channel_id, 0)
         if time.monotonic() < cooldown_until:
             return
@@ -942,11 +990,21 @@ class Monitor:
             process=process,
             log_handle=log_handle,
             log_limit_bytes=int(cfg["recording_log_max_mb"]) * 1024 * 1024,
+            video_id=result.video_id,
         )
         self._active[recording_id] = active
         self._active_by_channel[channel_id] = recording_id
         active.task = asyncio.create_task(self._consume(active), name=f"recording-{recording_id}")
         self._active_tasks_add(active.task)
+        if cfg["record_chat"]:
+            live_from_start = platform == "youtube" and "--live-from-start" in command
+            self._start_chat(
+                active,
+                result.video_id,
+                cfg,
+                # Such a video starts when the stream did, not when we did.
+                video_started_at=result.live_started_at if live_from_start else None,
+            )
         self._db.add_event(
             "info",
             "recording",
@@ -954,6 +1012,144 @@ class Monitor:
             channel_id,
         )
         logger.info("[%s] Recording started: %s — %s", recording_id, channel_name, title)
+
+    # -------------------------------------------------------------------- chat
+    def _start_chat(
+        self,
+        active: ActiveRecording,
+        video_id: str | None,
+        cfg: dict[str, Any],
+        video_started_at: float | None = None,
+    ) -> None:
+        """Record chat beside the video. Problems here never stop the recording."""
+
+        def note(text: str, warn: bool) -> None:
+            self._write_log_line(active, f"# {text}")
+            if warn:
+                self._db.add_event(
+                    "warning",
+                    "recording",
+                    f"{platform_label(active.platform)}: {active.channel_name} — {text}",
+                    active.channel_id,
+                )
+
+        try:
+            active.chat = ChatRecorder(
+                active.recording_id,
+                active.platform,
+                active.url,
+                video_id,
+                cfg,
+                self._config.chat_dir,
+                note,
+            )
+            if active.platform in {"twitch", "kick"}:
+                # yt-dlp may report a player URL; the channel's own URL names the chat.
+                channel = self._db.get_channel(active.channel_id)
+                if channel:
+                    active.chat.url = channel["url"]
+            active.chat.start()
+        except Exception:  # noqa: BLE001 - chat is optional
+            logger.exception("[%s] Could not start recording chat", active.recording_id)
+            active.chat = None
+            return
+        if video_started_at:
+            active.live_from_start = True
+            self._set_chat_start(active, int(video_started_at * 1000))
+        self._background(self._watch_media_start(active))
+
+    def _set_chat_start(self, active: ActiveRecording, start_ms: int) -> None:
+        active.chat_start_ms = start_ms
+        self._db.update_recording(active.recording_id, chat_start_ms=start_ms)
+
+    async def _watch_media_start(self, active: ActiveRecording) -> None:
+        """Note when the first video data arrives; that is time 0 for chat.
+
+        With live-from-start the video begins long before it arrives, so its own
+        timestamp is used instead.
+        """
+        deadline = time.monotonic() + MEDIA_START_TIMEOUT
+        while not active.finalized and time.monotonic() < deadline:
+            if active.live_from_start:
+                first = await asyncio.to_thread(
+                    youtube_first_segment_ms, active.output_dir, active.file_prefix
+                )
+                if first is not None:
+                    self._set_chat_start(active, first)
+                    return
+                await asyncio.sleep(MEDIA_START_POLL)
+                continue
+            asked = time.time()
+            if await asyncio.to_thread(media_has_data, active.output_dir, active.file_prefix):
+                self._set_chat_start(active, int(asked * 1000))
+                return
+            await asyncio.sleep(MEDIA_START_POLL)
+
+    async def _chat_zero(
+        self, active: ActiveRecording, filepath: str | None, cfg: dict[str, Any]
+    ) -> int:
+        """Unix time (ms) of the video's first frame.
+
+        The video is longer than the time spent recording it by exactly the
+        part that was already buffered when recording began.
+        """
+        arrived = active.chat_start_ms or int(active.started_epoch * 1000)
+        if active.live_from_start:
+            return arrived
+        lead = VIDEO_LEAD_DEFAULT
+        length = await probe_duration(filepath, cfg) if filepath else None
+        if length and active.ended_epoch and active.chat_start_ms:
+            measured = length - (active.ended_epoch - arrived / 1000)
+            # Outside this range something else happened, such as lost segments.
+            if 0 <= measured <= VIDEO_LEAD_MAX:
+                lead = measured
+        return arrived - int(lead * 1000)
+
+    async def _finish_chat(
+        self, active: ActiveRecording, filepath: str | None, cfg: dict[str, Any]
+    ) -> None:
+        chat, active.chat = active.chat, None
+        if chat is None:
+            return
+        try:
+            await chat.stop()
+            start_ms = await self._chat_zero(active, filepath, cfg)
+            path, count = await asyncio.to_thread(
+                finish_chat,
+                chat.path,
+                self._config.captions_dir,
+                filepath,
+                start_ms,
+                active.platform,
+            )
+            if path:
+                self._db.update_recording(
+                    active.recording_id,
+                    chat_path=path,
+                    chat_count=count,
+                    chat_start_ms=start_ms,
+                )
+            self._write_log_line(active, f"# Chat: {count} message(s) saved")
+        except Exception:  # noqa: BLE001 - never lose the recording over chat
+            logger.exception("[%s] Could not save chat", active.recording_id)
+
+    async def _recover_chats(self, unfinished: list[Path]) -> None:
+        """Finish chat files left behind when the app was killed."""
+        if not unfinished:
+            return
+        try:
+            recovered = await asyncio.to_thread(
+                recover_chats,
+                unfinished,
+                self._config.captions_dir,
+                self._db.get_recording,
+                self._db.update_recording,
+            )
+        except Exception:  # noqa: BLE001 - housekeeping
+            logger.exception("Could not recover unfinished chat files")
+            return
+        if recovered:
+            logger.info("Recovered chat of %s interrupted recording(s)", recovered)
 
     def _fail(
         self,
@@ -1042,7 +1238,10 @@ class Monitor:
                 break
             line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
             self._handle_output_line(active, line)
-        return await process.wait()
+        exit_code = await process.wait()
+        if active.ended_epoch is None:
+            active.ended_epoch = time.time()
+        return exit_code
 
     @staticmethod
     def _write_log_line(active: ActiveRecording, line: str) -> None:
@@ -1086,6 +1285,8 @@ class Monitor:
             return
         active.finalized = True
         cfg = self._settings.typed()
+        if active.chat is not None:
+            active.chat.request_stop()
 
         # All file access below runs in a worker thread: the recordings
         # directory may be a network share that is slow while it is busy.
@@ -1116,6 +1317,8 @@ class Monitor:
             if filepath and size
             else False
         )
+
+        await self._finish_chat(active, filepath, cfg)
 
         if self._shutting_down:
             status = "interrupted"
@@ -1162,7 +1365,9 @@ class Monitor:
 
         if status in {"completed", "stopped"}:
             self._reset_fail_state(active.channel_id)
-            self._db.set_channel_status(active.channel_id, "offline")
+            if status == "completed":
+                self._db.set_channel_status(active.channel_id, "offline")
+            # After "stopped" the stream is probably still live; the next check tells.
             level = "info"
             message = (
                 f"{platform_label(active.platform)}: recording stopped for "
@@ -1255,6 +1460,10 @@ class Monitor:
             timeout = self._stop_timeout()
         if not active.stop_requested:
             active.stop_requested = True
+            self._left_alone[active.channel_id] = active.video_id or ""
+            active.ended_epoch = active.ended_epoch or time.time()
+            if active.chat is not None:
+                active.chat.request_stop()
             if active.process is not None:
                 self._interrupt(active.process)
         task = active.task
@@ -1327,6 +1536,9 @@ class Monitor:
         logger.info("Stopping %s active recording(s): %s", len(active_list), reason)
         for active in active_list:
             active.stop_requested = True
+            active.ended_epoch = active.ended_epoch or time.time()
+            if active.chat is not None:
+                active.chat.request_stop()
             if active.process is not None:
                 self._interrupt(active.process)
         tasks = [active.task for active in active_list if active.task is not None]
@@ -1363,4 +1575,5 @@ class Monitor:
 
     def forget_channel(self, channel_id: int) -> None:
         self._channel_locks.pop(channel_id, None)
+        self._left_alone.pop(channel_id, None)
         self._reset_fail_state(channel_id)

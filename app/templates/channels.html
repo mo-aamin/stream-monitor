@@ -162,10 +162,12 @@
                 <svg class="icon"><use href="#i-refresh"/></svg>
               </button>
             {% endif %}
-            <a class="icon-btn" href="{{ channel.url }}" target="_blank" rel="noopener noreferrer"
-               title="Open channel" aria-label="Open channel">
-              <svg class="icon"><use href="#i-external"/></svg>
-            </a>
+            <button class="icon-btn" type="button" data-action="watch-live" data-id="{{ channel.id }}"
+                    data-url="{{ channel.url }}" data-platform="{{ platform_label(channel.platform) }}"
+                    data-title="{{ channel.name or channel.identifier }}"
+                    title="Watch live" aria-label="Watch live">
+              <svg class="icon"><use href="#i-watch"/></svg>
+            </button>
             <button class="icon-btn" type="button" data-action="toggle-channel" data-id="{{ channel.id }}"
                     title="{{ 'Disable' if channel.enabled else 'Enable' }} monitoring"
                     aria-label="{{ 'Disable' if channel.enabled else 'Enable' }} monitoring">
@@ -193,4 +195,5 @@
   </div>
   {% endif %}
 </section>
+{% include "_player.html" %}
 {% endblock %}
