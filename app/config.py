@@ -7,10 +7,13 @@ managed by :mod:`app.services.settings`.
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
+
+logger = logging.getLogger("streammonitor.config")
 
 
 def _env(name: str, default: str) -> str:
@@ -70,6 +73,16 @@ class AppConfig:
         return self.log_dir / "recordings"
 
     @property
+    def chat_dir(self) -> Path:
+        """Chat of recordings in progress; finished chat moves to captions_dir."""
+        return self.data_dir / "chat"
+
+    @property
+    def captions_dir(self) -> Path:
+        """Finished chat files, one per recording."""
+        return self.recordings_dir / "captions"
+
+    @property
     def default_tools(self) -> dict[str, str]:
         """Default tool paths seeded into settings on first run."""
         return {
@@ -83,7 +96,13 @@ class AppConfig:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.recording_log_dir.mkdir(parents=True, exist_ok=True)
+        self.chat_dir.mkdir(parents=True, exist_ok=True)
         self.recordings_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self.captions_dir.mkdir(exist_ok=True)
+        except OSError:
+            # Not worth refusing to start: it is tried again for each recording.
+            logger.warning("Could not create %s", self.captions_dir, exc_info=True)
 
 
 def load_config() -> AppConfig:

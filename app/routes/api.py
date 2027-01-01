@@ -9,12 +9,13 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 
 from ..database import DuplicateChannelError
+from ..services.chat import read_chat
 from ..services.platforms import (
     ChannelValidationError,
     normalize_channel,
     platform_label,
 )
-from ..utils import human_size, tail_text
+from ..utils import clamp_int, human_size, tail_text
 
 router = APIRouter(prefix="/api")
 
@@ -25,6 +26,11 @@ _DELETE_STOP_TIMEOUT = 120.0
 
 # Statuses whose output file is finalized and can be played in the browser.
 PLAYABLE_STATUSES = frozenset({"completed", "stopped"})
+
+# Limits for chat requests (milliseconds).
+_MAX_CHAT_MS = 60 * 24 * 60 * 60 * 1000
+_MAX_CHAT_WINDOW_MS = 10 * 60 * 1000
+_MAX_CHAT_OFFSET_MS = 10 * 60 * 1000
 
 # MIME types for the in-browser player. Anything not listed is served as a
 # generic binary; the player shows a "can't be played" message for it.
@@ -50,10 +56,27 @@ class RecordingFileResponse(FileResponse):
 
 
 def _delete_if_exists(path: Path) -> bool:
-    if not path.exists():
+    try:
+        path.unlink()
+    except FileNotFoundError:
         return False
-    path.unlink()
     return True
+
+
+def _delete_video(ctx, filepath: str) -> str:
+    """Blocking: delete a recording's video.
+
+    Returns ``deleted``, ``missing`` or ``outside`` (not in the recordings folder,
+    so never touched). Raises OSError if it is there but can't be deleted.
+    """
+    folder = Path(ctx.config.recordings_dir).resolve()
+    path = Path(filepath).resolve()
+    if not path.is_relative_to(folder):
+        return "outside"
+    if not folder.is_dir():
+        # A disconnected share must not look like an already deleted video.
+        raise OSError(f"the recordings folder {folder} is not available")
+    return "deleted" if _delete_if_exists(path) else "missing"
 
 
 def _ctx(request: Request):
@@ -378,6 +401,58 @@ def recording_video(request: Request, recording_id: int):
     )
 
 
+def _chat_file(ctx, recording: dict) -> Path | None:
+    """Blocking: the recording's chat file, if it is in a folder the app manages."""
+    if not recording.get("chat_path"):
+        return None
+    path = Path(recording["chat_path"]).resolve()
+    for folder in (ctx.config.captions_dir, ctx.config.chat_dir):
+        if path.is_relative_to(Path(folder).resolve()):
+            return path
+    return None
+
+
+@router.get("/recordings/{recording_id}/chat")
+def recording_chat(request: Request, recording_id: int):
+    """Chat messages between two points in the video (milliseconds)."""
+    ctx = _ctx(request)
+    recording = ctx.db.get_recording(recording_id)
+    if recording is None:
+        raise HTTPException(404, "Recording not found.")
+    path = _chat_file(ctx, recording)
+    if path is None or not path.is_file():
+        raise HTTPException(404, "This recording has no chat.")
+    params = request.query_params
+    first = clamp_int(params.get("from"), -_MAX_CHAT_MS, _MAX_CHAT_MS, 0)
+    last = clamp_int(params.get("to"), first, first + _MAX_CHAT_WINDOW_MS, first + 60_000)
+    context = clamp_int(params.get("context"), 0, 200, 0)
+    try:
+        result = read_chat(
+            path, int(recording.get("chat_start_ms") or 0), first, last, context=context
+        )
+    except (OSError, ValueError, KeyError):
+        raise HTTPException(500, "The chat file could not be read.") from None
+    return {
+        "ok": True,
+        "count": recording.get("chat_count"),
+        "offset_ms": recording.get("chat_offset_ms") or 0,
+        **result,
+    }
+
+
+@router.post("/recordings/{recording_id}/chat-offset")
+async def set_chat_offset(request: Request, recording_id: int):
+    """Save the timing correction made in the player."""
+    ctx = _ctx(request)
+    data = await _json(request)
+    value = data.get("offset_ms")
+    if isinstance(value, bool) or not isinstance(value, int) or abs(value) > _MAX_CHAT_OFFSET_MS:
+        raise HTTPException(400, "offset_ms must be a whole number within 10 minutes.")
+    if not ctx.db.update_recording(recording_id, chat_offset_ms=value):
+        raise HTTPException(404, "Recording not found.")
+    return {"ok": True, "offset_ms": value}
+
+
 @router.post("/recordings/{recording_id}/stop")
 async def stop_recording(request: Request, recording_id: int):
     ctx = _ctx(request)
@@ -388,27 +463,41 @@ async def stop_recording(request: Request, recording_id: int):
 
 @router.delete("/recordings/{recording_id}")
 async def delete_recording(request: Request, recording_id: int):
+    """Delete a recording's video, captions, log and entry."""
     ctx = _ctx(request)
     recording = ctx.db.get_recording(recording_id)
     if recording is None:
         raise HTTPException(404, "Recording not found.")
     if recording["status"] == "recording":
         await ctx.monitor.stop_recording(recording_id, timeout=_DELETE_STOP_TIMEOUT)
+        # Stopping settles the final file names (and writes the chat file).
+        recording = ctx.db.get_recording(recording_id) or recording
 
-    delete_file = request.query_params.get("delete_file") in {"1", "true", "yes"}
-    file_deleted = False
-    file_error: str | None = None
-    if delete_file and recording.get("filepath"):
-        # resolve() and unlink() hit the recordings share, which can be slow
-        # while it is busy; keep them off the event loop.
-        file_path = await asyncio.to_thread(Path(recording["filepath"]).resolve)
-        recordings_dir = await asyncio.to_thread(Path(ctx.config.recordings_dir).resolve)
-        if not file_path.is_relative_to(recordings_dir):
-            raise HTTPException(400, "Refusing to delete a file outside the recordings directory.")
-        try:
-            file_deleted = await asyncio.to_thread(_delete_if_exists, file_path)
-        except OSError as exc:
-            file_error = str(exc)
+    # Everything goes together: video, captions, then the entry. If a file can't
+    # be deleted the entry stays, so it can be seen and tried again. File access
+    # can be slow on a busy share, so it stays off the event loop.
+    video = "missing"
+    what = "video"
+    try:
+        if recording.get("filepath"):
+            video = await asyncio.to_thread(_delete_video, ctx, recording["filepath"])
+        what = "captions"
+        captions = await asyncio.to_thread(_chat_file, ctx, recording)
+        captions_deleted = captions is not None and await asyncio.to_thread(
+            _delete_if_exists, captions
+        )
+    except OSError as exc:
+        reason = exc.strerror or str(exc)
+        name = recording.get("filename") or recording_id
+        ctx.db.add_event(
+            "error",
+            "recording",
+            f"Could not delete the {what} of {name}: {reason}",
+            recording.get("channel_id"),
+        )
+        raise HTTPException(
+            500, f"Could not delete the {what}: {reason}. The entry was kept so you can try again."
+        ) from None
 
     # Keep the logs directory from growing forever when entries are removed.
     log_path = recording.get("log_path")
@@ -425,15 +514,21 @@ async def delete_recording(request: Request, recording_id: int):
     ctx.db.add_event(
         "info",
         "recording",
-        f"Recording entry deleted: {recording.get('filename') or recording_id}"
-        + (" (file deleted)" if file_deleted else ""),
+        f"Recording deleted: {recording.get('filename') or recording_id}",
         recording.get("channel_id"),
     )
+    message = "Recording deleted."
+    if video == "outside":
+        message = (
+            "Entry deleted. Its video is outside the recordings folder and was left alone: "
+            f"{recording['filepath']}"
+        )
     return {
         "ok": True,
-        "file_deleted": file_deleted,
-        "file_error": file_error,
-        "message": "Recording deleted." if not file_error else f"Entry deleted, file error: {file_error}",
+        "video_deleted": video == "deleted",
+        "captions_deleted": captions_deleted,
+        "file_left": video == "outside",
+        "message": message,
     }
 
 

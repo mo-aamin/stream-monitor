@@ -59,6 +59,7 @@ def build_defaults(config: AppConfig) -> dict[str, SettingSpec]:
         # Minutes; skip --live-from-start for streams live longer than this (0 = no limit).
         "youtube_live_from_start_max_age": SettingSpec("int", "120", 0, 7200),
         "write_info_json": SettingSpec("bool", "0"),
+        "record_chat": SettingSpec("bool", "1"),
         "extra_ytdlp_args": SettingSpec("str", ""),
         # Logs
         "recording_log_retention_days": SettingSpec("int", "30", 0, 3650),

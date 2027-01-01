@@ -16,7 +16,7 @@ from typing import Any, Iterator
 
 from .utils import utcnow_iso
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS channels (
@@ -54,7 +54,11 @@ CREATE TABLE IF NOT EXISTS recordings (
     exit_code        INTEGER,
     error            TEXT,
     log_path         TEXT,
-    ytdlp_version    TEXT
+    ytdlp_version    TEXT,
+    chat_path        TEXT,
+    chat_count       INTEGER,
+    chat_start_ms    INTEGER,
+    chat_offset_ms   INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_recordings_started
@@ -82,6 +86,19 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_created
     ON events (created_at DESC);
 """
+
+
+# Columns added after version 1, for databases created before them.
+_ADDED_COLUMNS = {
+    "recordings": {
+        "chat_path": "TEXT",
+        "chat_count": "INTEGER",
+        # Unix time (ms) of the first video data: chat time 0.
+        "chat_start_ms": "INTEGER",
+        # Correction set in the player; positive shows chat later.
+        "chat_offset_ms": "INTEGER NOT NULL DEFAULT 0",
+    },
+}
 
 
 class DuplicateChannelError(Exception):
@@ -114,6 +131,11 @@ class Database:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
             conn.executescript(SCHEMA)
+            for table, columns in _ADDED_COLUMNS.items():
+                existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+                for name, definition in columns.items():
+                    if name not in existing:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     # ------------------------------------------------------------------ helpers
@@ -274,6 +296,7 @@ class Database:
             "channel_id", "filename", "filepath", "status", "finished_at",
             "duration_seconds", "size_bytes", "exit_code", "error", "log_path",
             "title", "video_id", "url",
+            "chat_path", "chat_count", "chat_start_ms", "chat_offset_ms",
         }
         return self._update("recordings", recording_id, values, allowed)
 

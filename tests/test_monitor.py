@@ -579,3 +579,133 @@ def test_successful_recording_resets_retry_state(ctx, tmp_path):
     assert ctx.db.get_recording(active.recording_id)["status"] == "completed"
     assert active.channel_id not in ctx.monitor._fail_cooldown
     assert active.channel_id not in ctx.monitor._quick_retries
+
+
+def _record_with_chat(ctx, tmp_path, monkeypatch, *, record_chat, length=None):
+    """Run a whole recording with stand-ins for yt-dlp and the chat server."""
+    import stat
+    import time
+
+    from app.services import chat, monitor as monitor_module
+    from app.services.monitor import CheckResult
+
+    script = tmp_path / "yt-dlp"
+    script.write_text(
+        "#!/usr/bin/env python3\nimport sys, time\n"
+        "out = sys.argv[sys.argv.index('-o') + 1].replace('%(ext)s', 'mkv').replace('%%', '%')\n"
+        "time.sleep(0.5); open(out, 'wb').write(b'video'); time.sleep(1)\n"
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setattr(monitor_module, "MEDIA_START_POLL", 0.02)
+
+    async def fake_duration(filepath, cfg):
+        return length
+
+    monkeypatch.setattr(monitor_module, "probe_duration", fake_duration)
+    ctx.settings.update({
+        "ytdlp_path": str(script), "merge_output_format": "mkv",
+        "filename_template": "Title.%(ext)s", "record_chat": record_chat,
+    })
+    channel = ctx.db.add_channel("twitch", "x", "https://www.twitch.tv/x", "X")
+    started = []
+
+    async def fake_twitch(self):
+        started.append(self.url)
+        self.add("1", {"t": int(time.time() * 1000), "u": "bob", "m": ["hello"]})
+        raise ConnectionError("chat server is down")
+
+    monkeypatch.setattr(chat.ChatRecorder, "_twitch", fake_twitch)
+
+    async def run():
+        monitor = ctx.monitor
+        result = CheckResult(status="live", live=True, title="T", url="https://player.test/")
+        began = time.time() * 1000
+        await monitor._start_recording(channel, result)
+        [active] = monitor._active.values()
+        await asyncio.wait_for(asyncio.shield(active.task), 15)
+        return began
+
+    began = asyncio.run(run())
+    return ctx.db.list_recordings()[0], began, started
+
+
+def test_recording_saves_chat_in_the_captions_folder(ctx, tmp_path, monkeypatch):
+    recording, began, started = _record_with_chat(
+        ctx, tmp_path, monkeypatch, record_chat=True, length=13.0
+    )
+    assert started[0] == "https://www.twitch.tv/x"
+    # A failing chat server does not affect the video.
+    assert recording["status"] == "completed"
+    name = os.path.basename(recording["filepath"]).replace(".mkv", ".chat.jsonl")
+    assert recording["chat_path"] == str(ctx.config.recordings_dir / "captions" / name)
+    assert os.path.dirname(recording["filepath"]) == str(ctx.config.recordings_dir)
+    assert os.path.isfile(recording["chat_path"]) and recording["chat_count"] == 1
+    # Video data arrived 0.5 s in and came for 1 s, yet the video is 13 s long:
+    # 12 s of it were buffered before, so its first frame is that much older.
+    assert -11_900 <= recording["chat_start_ms"] - began <= -10_500
+    assert list(ctx.config.chat_dir.iterdir()) == []
+
+
+def test_chat_timing_without_a_usable_video_length(ctx, tmp_path, monkeypatch):
+    for length in (None, 500.0):
+        recording, began, _ = _record_with_chat(
+            ctx, tmp_path, monkeypatch, record_chat=True, length=length
+        )
+        # The typical 8 s, from when data arrived rather than when yt-dlp started.
+        assert -7_700 <= recording["chat_start_ms"] - began <= -5_000
+        ctx.db.delete_channel(recording["channel_id"])
+
+
+def test_chat_can_be_switched_off(ctx, tmp_path, monkeypatch):
+    recording, _, started = _record_with_chat(ctx, tmp_path, monkeypatch, record_chat=False)
+    assert recording["status"] == "completed"
+    assert started == [] and recording["chat_path"] is None
+
+
+def test_live_from_start_chat_uses_the_time_stamped_in_the_video(ctx, tmp_path, monkeypatch):
+    import stat
+    import time
+
+    from app.services import chat, monitor as monitor_module
+    from app.services.monitor import CheckResult
+
+    now = time.time()
+    first_ms = int((now - 60) * 1000)  # when the video really begins
+    script = tmp_path / "yt-dlp"
+    script.write_text(
+        "#!/usr/bin/env python3\nimport os, sys, time\n"
+        "assert '--live-from-start' in sys.argv\n"
+        "out = sys.argv[sys.argv.index('-o') + 1].replace('%%', '%')\n"
+        "part = out.replace('%(ext)s', 'f140.mp4.part')\n"
+        f"open(part, 'wb').write(b'\\0ftyp' + b'Ingestion-Walltime-Us: {first_ms}000\\r\\n')\n"
+        "time.sleep(1); os.rename(part, out.replace('%(ext)s', 'mkv'))\n"
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setattr(monitor_module, "MEDIA_START_POLL", 0.02)
+    ctx.settings.update({
+        "ytdlp_path": str(script), "merge_output_format": "mkv", "youtube_live_from_start": True,
+        "filename_template": "100% Title.%(ext)s", "record_chat": True,
+    })
+    channel = ctx.db.add_channel("youtube", "@x", "https://www.youtube.com/@x", "X")
+
+    async def fake_youtube(self):
+        self.add("1", {"t": int(time.time() * 1000), "u": "bob", "m": ["hello"]})
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(chat.ChatRecorder, "_youtube", fake_youtube)
+
+    async def run():
+        result = CheckResult(
+            status="live", live=True, title="T", url="https://www.youtube.com/watch?v=abcdefghijk",
+            video_id="abcdefghijk",
+            # YouTube's own start time is minutes too early.
+            live_started_at=now - 330,
+        )
+        await ctx.monitor._start_recording(channel, result)
+        [active] = ctx.monitor._active.values()
+        await asyncio.wait_for(asyncio.shield(active.task), 15)
+
+    asyncio.run(run())
+    recording = ctx.db.list_recordings()[0]
+    assert recording["status"] == "completed" and recording["chat_count"] == 1
+    assert recording["chat_start_ms"] == first_ms

@@ -19,6 +19,7 @@ from .config import AppConfig, load_config
 from .context import STATIC_DIR, build_context, render
 from .routes import api as api_routes
 from .routes import pages as page_routes
+from .services.chat import EMOTE_HOSTS
 from .services.maintenance import Maintenance
 
 logger = logging.getLogger("streammonitor")
@@ -79,6 +80,10 @@ def configure_logging(config: AppConfig) -> None:
     root._streammonitor_configured = True  # type: ignore[attr-defined]
 
 
+# Chat replay shows the platforms' own emotes, loaded from their servers.
+_EMOTE_SOURCES = " ".join(f"https://{host}" for host in EMOTE_HOSTS)
+
+
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         response = await call_next(request)
@@ -87,7 +92,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault(
             "Content-Security-Policy",
-            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+            f"default-src 'self'; img-src 'self' data: {_EMOTE_SOURCES}; style-src 'self' 'unsafe-inline'; "
             "script-src 'self'; connect-src 'self'; base-uri 'none'; "
             "form-action 'self'; frame-ancestors 'none'",
         )

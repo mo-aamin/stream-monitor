@@ -98,6 +98,27 @@ async def probe_format(ffprobe: str, path: str) -> str | None:
     return text[0].strip() if text else None
 
 
+async def probe_duration(filepath: str, cfg: dict[str, Any]) -> float | None:
+    """Length of a finished recording in seconds, or None if it can't be read."""
+    ffprobe = _resolve(cfg.get("ffprobe_path"), "ffprobe")
+    if not ffprobe:
+        return None
+    code, out = await _run(
+        [
+            ffprobe, "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            filepath,
+        ],
+        PROBE_TIMEOUT,
+    )
+    try:
+        seconds = float(out.strip()) if code == 0 else 0.0
+    except ValueError:
+        return None
+    return seconds if seconds > 0 else None
+
+
 async def probe_stream_durations(
     ffprobe: str, path: str
 ) -> tuple[float | None, float | None]:

@@ -219,6 +219,10 @@
           <input type="checkbox" name="write_info_json" {{ 'checked' if settings.write_info_json }}>
           <span><strong>Write info JSON</strong><small>Sidecar metadata for each recording</small></span>
         </label>
+        <label class="check-card">
+          <input type="checkbox" name="record_chat" {{ 'checked' if settings.record_chat }}>
+          <span><strong>Record chat</strong><small>Save live chat for every channel and replay it beside the video. Applies to new recordings.</small></span>
+        </label>
       </div>
 
       <div class="field">

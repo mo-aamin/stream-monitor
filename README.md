@@ -19,6 +19,7 @@ Built with FastAPI, SQLite, yt-dlp, FFmpeg and Deno.
 
 - **Set and forget:** add a channel once, and every live stream is recorded automatically.
 - **Four platforms:** YouTube, Twitch, Kick and Rumble.
+- **Chat replay:** live chat is saved with each recording and plays back beside the video.
 - **Everything bundled:** FFmpeg, Deno, yt-dlp and `curl-cffi` come in the image.
 - **Web UI:** dashboard, channels, recording history, video playback, and settings.
 - **Multi-architecture:** runs natively on `linux/amd64` and `linux/arm64`.
@@ -249,6 +250,27 @@ only formats the browser can decode will play. The default MP4 (H.264/AAC)
 output plays everywhere. MKV, MPEG-TS, or VP9/AV1 (in Safari) show a "can't be
 played" message; open those from the `recordings` folder in a desktop player.
 
+**Chat replay:** live chat is recorded for every channel and shown to the right
+of the video, in step with play, pause and seek. Turn it off under
+**Settings → Record chat**.
+
+- Chat is saved in the `captions` folder inside your recordings folder, as
+  `captions/<video name>.chat.jsonl`, one message per line.
+- **Delete** on the Recordings page removes the entry, the video and its captions
+  together.
+- Chat can only be captured while a stream is live, so recordings made before
+  this feature have none.
+- Use **−** / **+** above the chat if it runs ahead of or behind the video. The
+  correction is saved for that recording.
+- YouTube only offers "Top chat" for live streams, which leaves out some
+  messages. With "live from start", chat from before the recording began is
+  mostly missing.
+- Emotes are loaded from each platform's servers during playback and show as
+  text when offline. BTTV, 7TV and FFZ emotes always show as text.
+- The browser's own fullscreen button shows the video without chat.
+- Kick and Rumble have no official way to read chat, so a change on their side
+  can stop it. The video is still recorded, and Activity shows a warning.
+
 ---
 
 ## Security
@@ -301,6 +323,16 @@ a `sha-…` tag or a digest instead.
 ---
 
 ## Changelog
+
+### Unreleased
+
+- **Chat recording and replay.** Live chat from YouTube, Twitch, Kick and Rumble
+  is saved with each recording and replayed beside the video on the Recordings
+  page. On by default; see **Settings → Record chat**. Chat files are kept in
+  the `captions` folder inside the recordings folder.
+- **One Delete button.** Deleting a recording now always removes its entry, video
+  and captions. "Remove entry (keep file)" is gone. If a file can't be deleted,
+  the entry stays so you can try again.
 
 ### v1.4.2 — 2026-12-15
 
