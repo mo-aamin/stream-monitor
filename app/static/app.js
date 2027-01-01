@@ -313,6 +313,7 @@
     if (!video) return;
     video.pause();
     closeChat();
+    closeLive();
     // Dropping the source and reloading aborts any in-flight range request.
     video.removeAttribute("src");
     video.load();
@@ -505,6 +506,10 @@
     closeChat();
     const dialog = $("#player-dialog");
     if (!layoutChat()) return;
+    if (live.channel) {
+      openLiveChat();
+      return;
+    }
     const run = chat.run;
     showChatNote("Loading chat…");
     try {
@@ -524,6 +529,9 @@
 
   function closeChat() {
     window.clearInterval(chat.timer);
+    window.clearInterval(live.chatTimer);
+    live.queue = [];
+    live.cursor = "";
     chat.run += 1;
     chat.id = null;
     chat.queue = [];
@@ -557,6 +565,284 @@
     $("#player-video")?.addEventListener("seeked", tickChat);
   }
 
+  /* ------------------------------------------------------------- watch live */
+  // The server passes the stream on as HLS. hls.js plays it where the browser
+  // can't do so itself, and is only loaded when somebody watches.
+  const LIVE_POLL = 1500; // ms between requests for new chat messages
+  const LIVE_DELAY = 10000; // ms behind live, when the stream doesn't say
+  const LIVE_RESTARTS = 4; // in a row, before giving up
+
+  const live = {
+    channel: null, // the button's data while a live stream is shown
+    viewer: "", // this player's ID on the server
+    run: 0, // increases on every open/close so late responses are ignored
+    hls: null,
+    quality: "", // chosen size, or "" for automatic
+    restarts: 0,
+    startedAt: 0,
+    mediaErrors: 0,
+    retryTimer: null,
+    queue: [], // chat messages that are ahead of the video
+    cursor: "",
+    chatTimer: null,
+    chatBusy: false,
+    chatNextAt: 0,
+  };
+
+  let hlsScript = null;
+  function loadHls() {
+    if (!hlsScript) {
+      hlsScript = new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = "/static/vendor/hls.light.min.js?v=1.7.5";
+        script.onload = () => resolve(window.Hls);
+        script.onerror = () => {
+          hlsScript = null;
+          script.remove();
+          reject(new Error("The live player could not be loaded."));
+        };
+        document.head.append(script);
+      });
+    }
+    return hlsScript;
+  }
+
+  // Switch the overlay between recordings (null) and a live channel.
+  function layoutLive(channel) {
+    live.channel = channel;
+    $("#player-dialog")?.classList.toggle("live", Boolean(channel));
+    $("#player-eyebrow").textContent = channel ? `Live · ${channel.platform}` : "Playback";
+    $("#chat-title").textContent = channel ? "Live chat" : "Chat replay";
+    $("#chat-panel").setAttribute("aria-label", channel ? "Live chat" : "Chat replay");
+    $("#chat-sync").classList.toggle("hidden", Boolean(channel));
+    $("#live-quality-field").classList.add("hidden");
+    $("#player-wait").classList.add("hidden");
+    const link = $("#live-link");
+    link.classList.toggle("hidden", !channel);
+    if (channel) {
+      link.href = channel.url;
+      $("#live-link-text").textContent = `Open on ${channel.platform}`;
+    }
+  }
+
+  function showLiveNote(text) {
+    const note = $("#player-wait");
+    note.textContent = text || "";
+    note.classList.toggle("hidden", !text);
+  }
+
+  // The stream can't be shown (any more): say why instead of the video.
+  function failLive(message) {
+    endLive();
+    closeChat();
+    const dialog = $("#player-dialog");
+    dialog.dataset.chat = "";
+    layoutChat();
+    showLiveNote("");
+    $("#live-quality-field").classList.add("hidden");
+    $("#player-video").classList.add("hidden");
+    const errorBox = $("#player-error");
+    errorBox.textContent = message;
+    errorBox.classList.remove("hidden");
+  }
+
+  // Let go of the stream, here and on the server.
+  function endLive() {
+    live.run += 1;
+    window.clearTimeout(live.retryTimer);
+    live.hls?.destroy();
+    live.hls = null;
+    if (live.viewer) navigator.sendBeacon(`/api/live/${live.viewer}/close`);
+    live.viewer = "";
+  }
+
+  function closeLive() {
+    if (!live.channel) return;
+    endLive();
+    layoutLive(null);
+  }
+
+  function openLive(button) {
+    const dialog = $("#player-dialog");
+    const video = $("#player-video");
+    if (!dialog || !video) return;
+    const { id, url, platform, title } = button.dataset;
+    layoutLive({ id, url, platform, title });
+    Object.assign(live, { quality: "", restarts: 0, mediaErrors: 0 });
+    $("#player-dialog-title").textContent = title;
+    $("#player-error").classList.add("hidden");
+    video.classList.remove("hidden");
+    dialog.dataset.filename = "";
+    dialog.dataset.chat = "";
+    layoutChat();
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
+    startLive();
+  }
+
+  async function startLive() {
+    endLive();
+    const run = live.run;
+    const { id, title } = live.channel;
+    const dialog = $("#player-dialog");
+    showLiveNote(live.restarts ? "Reconnecting to the stream…" : "Connecting to the stream…");
+    let data;
+    let Hls = null;
+    try {
+      data = await api(`/api/channels/${encodeURIComponent(id)}/live`, { method: "POST" });
+      if (run === live.run) Hls = await loadHls();
+    } catch (error) {
+      if (run === live.run) failLive(error.message);
+      else if (data) navigator.sendBeacon(`/api/live/${data.id}/close`);
+      return;
+    }
+    if (run !== live.run) {
+      // Closed while the server was still looking for the stream.
+      navigator.sendBeacon(`/api/live/${data.id}/close`);
+      return;
+    }
+    live.viewer = data.id;
+    live.startedAt = Date.now();
+    $("#player-dialog-title").textContent = [data.channel_name || title, data.title].filter(Boolean).join(" — ");
+    const video = $("#player-video");
+    if (Hls.isSupported()) playWithHls(Hls, video, data);
+    else if (video.canPlayType("application/vnd.apple.mpegurl")) video.src = data.playlist;
+    else {
+      failLive("This browser can't play live streams.");
+      return;
+    }
+    video.play().catch(() => {
+      /* autoplay may be blocked; the controls remain available */
+    });
+    const chatOpen = Boolean(dialog.dataset.chat);
+    dialog.dataset.chat = "live";
+    if (!chatOpen) openChat();
+  }
+
+  function playWithHls(Hls, video, data) {
+    const hls = new Hls({
+      lowLatencyMode: false,
+      liveSyncDurationCount: 3,
+      liveMaxLatencyDurationCount: 15,
+      backBufferLength: 60,
+      capLevelToPlayerSize: true,
+    });
+    live.hls = hls;
+    hls.on(Hls.Events.MANIFEST_PARSED, () => showQualities(hls, data.qualities));
+    hls.on(Hls.Events.ERROR, (_, error) => {
+      if (live.hls !== hls || !error.fatal) return;
+      if (error.response?.code === 410) {
+        failLive("The stream has ended.");
+      } else if (error.type === Hls.ErrorTypes.MEDIA_ERROR && live.mediaErrors < 3) {
+        live.mediaErrors += 1;
+        hls.recoverMediaError();
+      } else {
+        restartLive();
+      }
+    });
+    hls.loadSource(data.playlist);
+    hls.attachMedia(video);
+  }
+
+  function restartLive() {
+    if (!live.channel) return;
+    if (Date.now() - live.startedAt > 60000) live.restarts = 0;
+    if (live.restarts >= LIVE_RESTARTS) {
+      failLive("The stream stopped and could not be reached again.");
+      return;
+    }
+    live.restarts += 1;
+    endLive();
+    showLiveNote("Reconnecting to the stream…");
+    live.retryTimer = window.setTimeout(startLive, 2000 * live.restarts);
+  }
+
+  function showQualities(hls, qualities) {
+    const select = $("#live-quality");
+    const option = (value, text) => {
+      const item = document.createElement("option");
+      item.value = value;
+      item.textContent = text;
+      return item;
+    };
+    select.replaceChildren(option("", "Auto"), ...qualities.map((item) => option(item.key, item.key)));
+    select.value = live.quality;
+    if (select.selectedIndex < 0) select.value = live.quality = "";
+    if (live.quality) setQuality(hls);
+    $("#live-quality-field").classList.toggle("hidden", qualities.length < 2);
+  }
+
+  function setQuality(hls) {
+    // -1, also when the size isn't found, is automatic.
+    hls.nextLevel = live.quality ? hls.levels.findIndex((item) => item.name === live.quality) : -1;
+  }
+
+  // When the picture on screen was broadcast, as Unix time in milliseconds.
+  function liveClock() {
+    const video = $("#player-video");
+    let shown = live.hls?.playingDate?.getTime();
+    if (!shown && !live.hls && typeof video.getStartDate === "function") {
+      shown = video.getStartDate().getTime() + video.currentTime * 1000;
+    }
+    return shown || Date.now() - LIVE_DELAY;
+  }
+
+  function openLiveChat() {
+    showChatNote("Connecting to chat…");
+    setChatFollow(true);
+    live.chatBusy = false;
+    live.chatNextAt = 0;
+    live.chatTimer = window.setInterval(tickLiveChat, 250);
+  }
+
+  async function tickLiveChat() {
+    const now = liveClock();
+    let due = 0;
+    while (due < live.queue.length && live.queue[due].t <= now) due += 1;
+    if (due) appendChat(live.queue.splice(0, due));
+    if (live.chatBusy || !live.viewer || Date.now() < live.chatNextAt) return;
+    const run = chat.run;
+    live.chatBusy = true;
+    let wait = LIVE_POLL;
+    try {
+      const data = await api(`/api/live/${live.viewer}/chat?cursor=${encodeURIComponent(live.cursor)}`);
+      if (run !== chat.run) return;
+      live.cursor = data.cursor;
+      live.queue.push(...data.messages);
+      const note = $("#chat-list .chat-note");
+      if (note) {
+        if (data.unavailable) note.textContent = "This stream has no chat.";
+        else if (data.connected) note.textContent = "Connected. New messages appear here in step with the video.";
+      }
+    } catch (_) {
+      wait = 5000; // the video reports a lost connection
+    } finally {
+      if (run === chat.run) {
+        live.chatBusy = false;
+        live.chatNextAt = Date.now() + wait;
+      }
+    }
+  }
+
+  function setupLive() {
+    const video = $("#player-video");
+    if (!video) return;
+    $("#live-quality").addEventListener("change", (event) => {
+      live.quality = event.target.value;
+      if (live.hls) setQuality(live.hls);
+    });
+    video.addEventListener("playing", () => {
+      if (live.channel) showLiveNote("");
+    });
+    video.addEventListener("ended", () => {
+      if (live.channel) failLive("The stream has ended.");
+    });
+    // Leaving the page doesn't close the overlay first.
+    window.addEventListener("pagehide", () => {
+      if (live.channel) closeDialog($("#player-dialog"));
+    });
+  }
+
   function closeDialog(dialog) {
     if (!dialog) return;
     if (typeof dialog.close === "function") dialog.close();
@@ -575,6 +861,7 @@
       errorBox.textContent = "";
       errorBox.classList.add("hidden");
     }
+    layoutLive(null);
     dialog.dataset.filename = button.dataset.filename || "";
     dialog.dataset.chat = button.dataset.chat ? button.dataset.id : "";
     video.classList.remove("hidden");
@@ -598,6 +885,11 @@
       // An error fired after the source was cleared on close is expected.
       const src = video.getAttribute("src");
       if (!src || !errorBox) return;
+      if (live.channel) {
+        // hls.js reports its own errors; this is the browser's own live player.
+        if (!live.hls) restartLive();
+        return;
+      }
       const code = video.error ? video.error.code : 0;
       let message = PLAYER_ERRORS[code] || "This recording could not be played.";
       // The media element can't tell "file missing" from "unsupported format";
@@ -623,7 +915,7 @@
       setBusy(button, true);
       try {
         const data = await api("/api/monitor/toggle", { method: "POST" });
-        toast(`Monitoring ${data.monitor.enabled ? "resumed" : "paused"}.`, "success");
+        toast(`Auto-recording turned ${data.monitor.recording_enabled ? "on" : "off"}.`, "success");
         reloadSoon(300);
       } finally {
         setBusy(button, false);
@@ -739,6 +1031,10 @@
 
     "play-recording": (button) => {
       openPlayer(button);
+    },
+
+    "watch-live": (button) => {
+      openLive(button);
     },
 
     "toggle-chat": () => {
@@ -927,6 +1223,7 @@
     loadVersions(false);
     setupPlayer();
     setupChat();
+    setupLive();
     document.querySelectorAll("dialog.dialog").forEach((dialog) => {
       // A click on the backdrop targets the <dialog> element itself.
       dialog.addEventListener("click", (event) => {

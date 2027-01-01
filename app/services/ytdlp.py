@@ -262,6 +262,7 @@ def parse_metadata(payload: str) -> dict[str, Any]:
         "webpage_url": str(data.get("webpage_url") or data.get("original_url") or ""),
         "extractor": str(data.get("extractor_key") or data.get("extractor") or ""),
         "live_started_at": _live_started_at(data),
+        "formats": [item for item in (data.get("formats") or []) if isinstance(item, dict)],
     }
 
 

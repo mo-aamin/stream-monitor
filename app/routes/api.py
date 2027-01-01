@@ -6,10 +6,11 @@ import asyncio
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from ..database import DuplicateChannelError
 from ..services.chat import read_chat
+from ..services.live import LiveError
 from ..services.platforms import (
     ChannelValidationError,
     normalize_channel,
@@ -211,6 +212,7 @@ async def toggle_channel(request: Request, channel_id: int):
         channel_id,
     )
     if enabled:
+        ctx.monitor.record_again(channel_id)
         ctx.monitor.schedule_channel_check(channel_id)
     return {"ok": True, "enabled": enabled}
 
@@ -247,6 +249,61 @@ async def check_channel(request: Request, channel_id: int):
     return {"ok": True, **result}
 
 
+# ------------------------------------------------------------------ watch live
+def _live_error(exc: LiveError) -> HTTPException:
+    return HTTPException(exc.status, str(exc))
+
+
+@router.post("/channels/{channel_id}/live")
+async def watch_channel(request: Request, channel_id: int):
+    """Open a player for a channel's live stream. Never records anything."""
+    ctx = _ctx(request)
+    channel = ctx.db.get_channel(channel_id)
+    if channel is None:
+        raise HTTPException(404, "Channel not found.")
+    try:
+        return {"ok": True, **await ctx.live.open(channel)}
+    except LiveError as exc:
+        raise _live_error(exc) from None
+
+
+@router.post("/live/{viewer}/close")
+async def close_live(request: Request, viewer: str):
+    _ctx(request).live.close(viewer)
+    return {"ok": True}
+
+
+@router.get("/live/{viewer}/chat")
+async def live_chat(request: Request, viewer: str, cursor: str | None = None):
+    try:
+        return {"ok": True, **_ctx(request).live.chat(viewer, cursor)}
+    except LiveError as exc:
+        raise _live_error(exc) from None
+
+
+@router.get("/live/{viewer}/{name}.m3u8")
+async def live_playlist(request: Request, viewer: str, name: str):
+    live = _ctx(request).live
+    try:
+        text = live.master(viewer) if name == "master" else await live.playlist(viewer, name)
+    except LiveError as exc:
+        raise _live_error(exc) from None
+    return Response(
+        text, media_type="application/vnd.apple.mpegurl", headers={"Cache-Control": "no-store"}
+    )
+
+
+@router.get("/live/{viewer}/s/{name}")
+async def live_segment(request: Request, viewer: str, name: str):
+    try:
+        status, headers, body = await _ctx(request).live.segment(
+            viewer, name, request.headers.get("range")
+        )
+    except LiveError as exc:
+        raise _live_error(exc) from None
+    return StreamingResponse(body, status, {**headers, "Cache-Control": "no-store"})
+
+
 @router.post("/channels/{channel_id}/stop")
 async def stop_channel_recording(request: Request, channel_id: int):
     ctx = _ctx(request)
@@ -256,40 +313,34 @@ async def stop_channel_recording(request: Request, channel_id: int):
 
 
 # --------------------------------------------------------------------- monitor
+# Channels are always checked. These only switch auto-recording.
 @router.post("/monitor/pause")
 async def pause_monitor(request: Request):
     ctx = _ctx(request)
-    await ctx.monitor.pause()
+    ctx.monitor.set_recording(False)
     return {"ok": True, "monitor": ctx.monitor.status()}
 
 
 @router.post("/monitor/resume")
 async def resume_monitor(request: Request):
     ctx = _ctx(request)
-    await ctx.monitor.resume()
+    ctx.monitor.set_recording(True)
     return {"ok": True, "monitor": ctx.monitor.status()}
 
 
 @router.post("/monitor/toggle")
 async def toggle_monitor(request: Request):
     ctx = _ctx(request)
-    # Base the decision on the actual loop state, not just the stored flag:
-    # a stopped loop with monitor_enabled=1 (MONITOR_AUTOSTART=false) should
-    # start when the user presses Resume.
-    if ctx.monitor.state == "running":
-        await ctx.monitor.pause()
-    else:
-        await ctx.monitor.resume()
+    ctx.monitor.set_recording(not ctx.monitor.recording_enabled)
     return {"ok": True, "monitor": ctx.monitor.status()}
 
 
 @router.post("/monitor/check-all")
 async def check_all(request: Request):
     ctx = _ctx(request)
-    allow_record = bool(ctx.settings.typed()["monitor_enabled"])
-    count = ctx.monitor.schedule_check_all(allow_record=allow_record)
+    count = ctx.monitor.schedule_check_all()
     if not ctx.monitor.loop_running:
-        message = "Monitor is stopped. Press Resume monitor to start checking."
+        message = "Channel checks are not running. Restart the app to start them."
     elif count == 0:
         message = "No enabled channels to check."
     else:
@@ -341,10 +392,13 @@ async def save_settings(request: Request):
     ctx = _ctx(request)
     data = await _json(request)
     values = data.get("values") if isinstance(data.get("values"), dict) else data
+    was_recording = ctx.monitor.recording_enabled
     try:
         saved = ctx.settings.update(values)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
+    if ctx.monitor.recording_enabled != was_recording:
+        ctx.monitor.recording_switched(not was_recording)
     ctx.tools.clear_cache()
     ctx.monitor.wake()
     ctx.db.add_event(

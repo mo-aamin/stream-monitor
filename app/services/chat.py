@@ -76,6 +76,8 @@ WARN_AFTER_FAILURES = 3
 LEAD_IN_MS = 120_000
 SEEN_IDS = 20_000
 FLUSH_SECONDS = 2.0
+# Newest messages kept in memory for somebody watching the stream live.
+RECENT_MESSAGES = 500
 # Kick and Rumble only report whole seconds. A message that arrived about when it
 # says it was sent gets its arrival time instead, so chat doesn't move in bursts.
 ARRIVAL_TOLERANCE_MS = 10_000
@@ -440,7 +442,7 @@ class ChatRecorder:
 
     def __init__(
         self,
-        recording_id: int,
+        recording_id: int | str,
         platform: str,
         url: str,
         video_id: str | None,
@@ -455,6 +457,10 @@ class ChatRecorder:
         self.path = chat_dir / f"{recording_id}.jsonl"
         self.work_dir = chat_dir / f"{recording_id}.tmp"
         self.count = 0
+        self.key = uuid.uuid4().hex[:12]  # tells one chat from another
+        self.recent: deque[tuple[int, dict[str, Any]]] = deque(maxlen=RECENT_MESSAGES)
+        self.connected = False
+        self.unavailable: str | None = None
         self._cfg = cfg
         self._note = note or (lambda text, warn: None)
         self._handle: Any = None
@@ -499,11 +505,15 @@ class ChatRecorder:
             self._seen[key] = None
             if len(self._seen) > SEEN_IDS:
                 self._seen.popitem(last=False)
+        self._save(message)
+        self.count += 1
+        self.recent.append((self.count, message))
+
+    def _save(self, message: dict[str, Any]) -> None:
         if self._handle is None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self._handle = open(self.path, "a", encoding="utf-8")
         self._handle.write(json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n")
-        self.count += 1
         if time.monotonic() - self._last_flush >= FLUSH_SECONDS:
             self._handle.flush()
             self._last_flush = time.monotonic()
@@ -528,11 +538,13 @@ class ChatRecorder:
             except asyncio.CancelledError:
                 raise
             except ChatUnavailable as exc:
+                self.unavailable = str(exc)
                 self._note(f"Chat is not being recorded: {exc}", True)
                 return
             except Exception as exc:  # noqa: BLE001 - chat must never affect the video
                 error = mask_credentials(str(exc) or type(exc).__name__)
                 logger.info("[%s] Chat connection lost: %s", self.recording_id, error)
+            self.connected = False
             healthy = self.count > before or time.monotonic() - began >= HEALTHY_SECONDS
             if healthy:
                 failures, delay = 0, RECONNECT_MIN
@@ -583,6 +595,7 @@ class ChatRecorder:
                 await ws.send_str("CAP REQ :twitch.tv/tags twitch.tv/commands")
                 await ws.send_str(f"NICK justinfan{random.randint(10000, 99999)}")
                 await ws.send_str(f"JOIN #{login}")
+                self.connected = True
                 async for payload in self._receive(ws, "PING :keepalive"):
                     for line in payload.split("\r\n"):
                         if line.startswith("PING"):
@@ -636,6 +649,7 @@ class ChatRecorder:
                         }
                     )
                 )
+                self.connected = True
                 ping = json.dumps({"event": "pusher:ping", "data": {}})
                 async for payload in self._receive(ws, ping):
                     event = json.loads(payload)
@@ -682,6 +696,7 @@ class ChatRecorder:
             try:
                 if response.status_code != 200:
                     raise ConnectionError(f"Rumble chat returned HTTP {response.status_code}")
+                self.connected = True
                 async for line in response.aiter_lines():
                     if not line.startswith(b"data:"):
                         continue
@@ -722,6 +737,7 @@ class ChatRecorder:
                 except asyncio.TimeoutError:
                     pass
                 self._add_youtube_lines(await asyncio.to_thread(tail.read))
+                self.connected = tail.found
         finally:
             if process.returncode is None:
                 await self._end_process(process)

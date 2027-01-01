@@ -21,13 +21,6 @@ def _env(name: str, default: str) -> str:
     return value if value is not None and value != "" else default
 
 
-def _env_bool(name: str, default: bool) -> bool:
-    value = os.environ.get(name)
-    if value is None or value == "":
-        return default
-    return value.strip().lower() in {"1", "true", "yes", "on"}
-
-
 def _default_tool(name: str, fallback: str) -> str:
     """Pick an executable path that exists on this machine, else a sensible default."""
     override = os.environ.get(f"{name.upper()}_PATH")
@@ -58,7 +51,6 @@ class AppConfig:
     port: int
     timezone: str
     log_level: str
-    monitor_autostart: bool
 
     @property
     def log_dir(self) -> Path:
@@ -130,5 +122,4 @@ def load_config() -> AppConfig:
         port=_parse_port(_env("APP_PORT", "8080")),
         timezone=timezone,
         log_level=_env("LOG_LEVEL", "INFO").upper(),
-        monitor_autostart=_env_bool("MONITOR_AUTOSTART", True),
     )

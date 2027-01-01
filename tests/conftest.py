@@ -21,7 +21,6 @@ def config(tmp_path: Path) -> AppConfig:
         port=8080,
         timezone="UTC",
         log_level="INFO",
-        monitor_autostart=False,
     )
 
 

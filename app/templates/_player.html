@@ -1,0 +1,43 @@
+{# Video overlay, for recordings and live streams. Filled in by app.js. #}
+<dialog id="player-dialog" class="dialog dialog-player">
+  <header class="dialog-head">
+    <div>
+      <p class="eyebrow" id="player-eyebrow">Playback</p>
+      <h2 id="player-dialog-title">Recording</h2>
+    </div>
+    <div class="player-head-actions">
+      <label class="live-quality hidden" id="live-quality-field">
+        <span>Quality</span>
+        <select id="live-quality"></select>
+      </label>
+      <a class="btn ghost sm hidden" id="live-link" target="_blank" rel="noopener noreferrer">
+        <svg class="icon"><use href="#i-external"/></svg> <span id="live-link-text">Open</span>
+      </a>
+      <button class="icon-btn hidden" id="chat-toggle" type="button" data-action="toggle-chat" aria-controls="chat-panel">
+        <svg class="icon"><use href="#i-chat"/></svg>
+      </button>
+      <button class="icon-btn" type="button" data-action="close-dialog" aria-label="Close">✕</button>
+    </div>
+  </header>
+  <div class="player-body">
+    <div class="player-stage">
+      <video id="player-video" controls preload="metadata" playsinline></video>
+      <p id="player-wait" class="player-wait hidden" role="status"></p>
+      <div id="player-error" class="player-error hidden" role="alert"></div>
+    </div>
+    <aside class="chat-panel hidden" id="chat-panel" aria-label="Chat replay">
+      <header class="chat-head">
+        <strong id="chat-title">Chat replay</strong>
+        <div class="chat-sync" id="chat-sync" title="Move chat earlier or later if it doesn't match the video. Saved for this recording.">
+          <button type="button" data-action="chat-sync" data-step="-1000" aria-label="Show chat one second earlier">−</button>
+          <output id="chat-offset">0 s</output>
+          <button type="button" data-action="chat-sync" data-step="1000" aria-label="Show chat one second later">+</button>
+        </div>
+      </header>
+      <div class="chat-scroll">
+        <div class="chat-list" id="chat-list" tabindex="0"></div>
+        <button class="chat-resume hidden" id="chat-resume" type="button" data-action="chat-resume">Jump to newest</button>
+      </div>
+    </aside>
+  </div>
+</dialog>

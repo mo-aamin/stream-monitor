@@ -948,6 +948,22 @@ code {
   max-height: calc(90vh - 80px);
   background: #000;
 }
+.player-wait { margin: 0; padding: 12px 22px; color: var(--muted); text-align: center; }
+.live-quality { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
+.live-quality.hidden { display: none; }
+.live-quality select {
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--panel-3);
+  color: var(--text);
+  font: inherit;
+}
+#live-link, .player-head-actions .icon-btn { white-space: nowrap; flex: none; }
+.dialog-player.live .dialog-head > div:first-child { min-width: 0; }
+.dialog-player.live video:not(.hidden) { aspect-ratio: 16 / 9; }
+.dialog-player.live .eyebrow { color: var(--red); }
 .player-error {
   margin: 0;
   padding: 28px 22px;
@@ -1011,6 +1027,9 @@ code {
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+}
+@media (max-width: 640px) {
+  .live-quality span, #live-link-text { display: none; }
 }
 @media (max-width: 960px) {
   .with-chat .player-body { grid-template-columns: minmax(0, 1fr); }

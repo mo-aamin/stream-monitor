@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from starlette.requests import Request
 from . import APP_NAME, __version__
 from .config import AppConfig
 from .database import Database
+from .services.live import LiveService
 from .services.monitor import Monitor
 from .services.platforms import PLATFORMS, platform_color, platform_label
 from .services.settings import SettingsService
@@ -34,6 +36,7 @@ class AppContext:
     settings: SettingsService
     tools: ToolService
     monitor: Monitor
+    live: LiveService
     templates: Jinja2Templates
 
 
@@ -51,8 +54,18 @@ def build_context(config: AppConfig) -> AppContext:
         settings=settings,
         tools=tools,
         monitor=monitor,
+        live=LiveService(db, settings, config, monitor),
         templates=templates,
     )
+
+
+def _asset_version() -> str:
+    """Changes with the scripts and styles, so browsers don't use old copies."""
+    digest = hashlib.sha256()
+    for path in sorted(STATIC_DIR.rglob("*")):
+        if path.suffix in {".js", ".css"}:
+            digest.update(path.read_bytes())
+    return digest.hexdigest()[:10]
 
 
 def build_templates(config: AppConfig) -> Jinja2Templates:
@@ -65,6 +78,7 @@ def build_templates(config: AppConfig) -> Jinja2Templates:
     env.filters["basename"] = lambda value: Path(value).name if value else "—"
     env.globals["app_name"] = APP_NAME
     env.globals["app_version"] = __version__
+    env.globals["asset_version"] = _asset_version()
     env.globals["platforms"] = PLATFORMS
     env.globals["platform_label"] = platform_label
     env.globals["platform_color"] = platform_color

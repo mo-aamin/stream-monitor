@@ -193,6 +193,7 @@ class CheckResult:
     message: str | None = None
     live_status: str | None = None
     live_started_at: float | None = None  # Unix time the stream went live, if known
+    formats: list[dict[str, Any]] = field(default_factory=list, repr=False)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -236,12 +237,18 @@ class ActiveRecording:
     chat: ChatRecorder | None = None
     chat_start_ms: int | None = None
     live_from_start: bool = False
+    video_id: str | None = None
     ended_epoch: float | None = None
     output_tail: deque[str] = field(default_factory=lambda: deque(maxlen=200))
 
 
 class Monitor:
-    """Polls channels and supervises one yt-dlp process per recording."""
+    """Polls channels and supervises one yt-dlp process per recording.
+
+    Enabled channels are checked for as long as the app runs, so live ones can be
+    watched. The ``monitor_enabled`` setting (auto-recording in the UI) only
+    decides whether they are also recorded.
+    """
 
     def __init__(
         self,
@@ -270,6 +277,8 @@ class Monitor:
         self._channel_locks: dict[int, asyncio.Lock] = {}
         self._fail_cooldown: dict[int, float] = {}
         self._quick_retries: dict[int, int] = {}
+        # Streams (by video ID) whose recording the user stopped, per channel.
+        self._left_alone: dict[int, str] = {}
 
         self._last_run_at: str | None = None
         self._next_run_at: str | None = None
@@ -288,11 +297,15 @@ class Monitor:
     def state(self) -> str:
         if self._shutting_down:
             return "stopped"
-        if not self.loop_running:
-            return "stopped"
-        if not self._settings.typed()["monitor_enabled"]:
-            return "paused"
-        return "running"
+        return "running" if self.loop_running else "stopped"
+
+    @property
+    def recording_enabled(self) -> bool:
+        return bool(self._settings.typed()["monitor_enabled"])
+
+    def is_left_alone(self, channel_id: int) -> bool:
+        """True if the user stopped recording this channel's current stream."""
+        return channel_id in self._left_alone
 
     def active_recording_ids(self) -> set[int]:
         return set(self._active)
@@ -344,7 +357,8 @@ class Monitor:
         cfg = self._settings.typed()
         return {
             "state": self.state,
-            "enabled": bool(cfg["monitor_enabled"]),
+            "recording_enabled": bool(cfg["monitor_enabled"]),
+            "enabled": bool(cfg["monitor_enabled"]),  # former name
             "loop_running": self.loop_running,
             "active_count": self.active_count,
             "active": self.active_recordings(),
@@ -397,18 +411,23 @@ class Monitor:
         if self._wake_event is not None:
             self._wake_event.set()
 
-    async def pause(self) -> None:
-        self._settings.update({"monitor_enabled": False})
-        self._db.add_event("info", "monitor", "Monitoring paused")
-        self._next_run_at = None
-        self.wake()
+    def record_again(self, channel_id: int) -> None:
+        """Forget that the user stopped recording this channel's stream."""
+        self._left_alone.pop(channel_id, None)
 
-    async def resume(self) -> None:
-        if not self.loop_running:
-            self.start()
-        self._settings.update({"monitor_enabled": True})
-        self._db.add_event("info", "monitor", "Monitoring resumed")
-        self.wake()
+    def set_recording(self, enabled: bool) -> None:
+        """Turn auto-recording on or off. Recordings in progress carry on."""
+        self._settings.update({"monitor_enabled": enabled})
+        self.recording_switched(enabled)
+
+    def recording_switched(self, enabled: bool) -> None:
+        """Act on a change of the auto-recording setting."""
+        self._db.add_event(
+            "info", "monitor", f"Auto-recording turned {'on' if enabled else 'off'}"
+        )
+        if enabled:
+            self._left_alone.clear()
+            self.wake()  # record what is live right away
 
     # ------------------------------------------------------------------- loop
     async def _loop(self) -> None:
@@ -417,11 +436,6 @@ class Monitor:
         while not stop_event.is_set():
             try:
                 cfg = self._settings.typed()
-                if not cfg["monitor_enabled"]:
-                    self._next_run_at = None
-                    await self._wait(2.0)
-                    continue
-
                 self._last_run_at = utcnow_iso()
                 channels = self._db.list_channels(enabled_only=True)
                 to_check = [
@@ -547,6 +561,17 @@ class Monitor:
                 await self._maybe_record(channel, result)
             return result
 
+    async def look_up(self, channel: dict[str, Any]) -> CheckResult:
+        """Find a channel's live stream without recording it or changing its status."""
+        return await self._perform_check(channel)
+
+    def chat_of_channel(self, channel_id: int) -> ChatRecorder | None:
+        """The chat being recorded for a channel, if any."""
+        active = self._active.get(self._active_by_channel.get(channel_id, -1))
+        if active is None or active.finalized or active.stop_requested:
+            return None
+        return active.chat
+
     async def check_channel_now(self, channel_id: int) -> dict[str, Any] | None:
         channel = self._db.get_channel(channel_id)
         if channel is None:
@@ -562,11 +587,11 @@ class Monitor:
         result = await self._check_with_gate(channel, allow_record=True)
         return result.as_dict() if result else None
 
-    def schedule_check_all(self, *, allow_record: bool = True) -> int:
+    def schedule_check_all(self) -> int:
         if not self.loop_running:
             return 0
         channels = self._db.list_channels(enabled_only=True)
-        self._background(self._run_check_all(channels, allow_record=allow_record))
+        self._background(self._run_check_all(channels))
         return len(channels)
 
     def schedule_channel_check(self, channel_id: int) -> None:
@@ -581,17 +606,10 @@ class Monitor:
 
         self._background(runner())
 
-    async def _run_check_all(
-        self, channels: list[dict[str, Any]], *, allow_record: bool
-    ) -> None:
+    async def _run_check_all(self, channels: list[dict[str, Any]]) -> None:
         await asyncio.gather(
-            *(
-                self._check_with_gate(channel, allow_record=allow_record)
-                for channel in channels
-            ),
-            return_exceptions=True,
+            *(self._check_with_gate(channel) for channel in channels), return_exceptions=True
         )
-        self.wake()
 
     def _background(self, coroutine) -> None:
         task = asyncio.create_task(coroutine)
@@ -681,6 +699,7 @@ class Monitor:
                 url=metadata["webpage_url"] or check_url,
                 live_status=metadata.get("live_status"),
                 live_started_at=metadata.get("live_started_at"),
+                formats=metadata["formats"],
             )
 
         kind = classify_failure(stderr_text)
@@ -836,6 +855,7 @@ class Monitor:
         elif result.status == "offline":
             # The stream ended; the next one starts with a clean slate.
             self._reset_fail_state(channel_id)
+            self._left_alone.pop(channel_id, None)
             self._db.set_channel_status(
                 channel_id, "offline", error=result.message
             )
@@ -855,12 +875,15 @@ class Monitor:
 
     # --------------------------------------------------------------- recording
     async def _maybe_record(self, channel: dict[str, Any], result: CheckResult) -> None:
-        cfg = self._settings.typed()
-        if not cfg["monitor_enabled"] or not self.loop_running or self._shutting_down:
+        if not self.recording_enabled or not self.loop_running or self._shutting_down:
             return
         channel_id = int(channel["id"])
         if channel_id in self._active_by_channel:
             return
+        if channel_id in self._left_alone:
+            if self._left_alone[channel_id] == (result.video_id or ""):
+                return
+            del self._left_alone[channel_id]  # a new stream
         cooldown_until = self._fail_cooldown.get(channel_id, 0)
         if time.monotonic() < cooldown_until:
             return
@@ -967,6 +990,7 @@ class Monitor:
             process=process,
             log_handle=log_handle,
             log_limit_bytes=int(cfg["recording_log_max_mb"]) * 1024 * 1024,
+            video_id=result.video_id,
         )
         self._active[recording_id] = active
         self._active_by_channel[channel_id] = recording_id
@@ -1341,7 +1365,9 @@ class Monitor:
 
         if status in {"completed", "stopped"}:
             self._reset_fail_state(active.channel_id)
-            self._db.set_channel_status(active.channel_id, "offline")
+            if status == "completed":
+                self._db.set_channel_status(active.channel_id, "offline")
+            # After "stopped" the stream is probably still live; the next check tells.
             level = "info"
             message = (
                 f"{platform_label(active.platform)}: recording stopped for "
@@ -1434,6 +1460,7 @@ class Monitor:
             timeout = self._stop_timeout()
         if not active.stop_requested:
             active.stop_requested = True
+            self._left_alone[active.channel_id] = active.video_id or ""
             active.ended_epoch = active.ended_epoch or time.time()
             if active.chat is not None:
                 active.chat.request_stop()
@@ -1548,4 +1575,5 @@ class Monitor:
 
     def forget_channel(self, channel_id: int) -> None:
         self._channel_locks.pop(channel_id, None)
+        self._left_alone.pop(channel_id, None)
         self._reset_fail_state(channel_id)
