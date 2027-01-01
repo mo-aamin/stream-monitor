@@ -33,27 +33,31 @@ Click any image to see it full size.
 
 **Dashboard:** live channels, active recordings, recent captures and runtime versions.
 
-<a href="screenshots/screenshot1.png"><img src="screenshots/screenshot1.png" alt="Dashboard showing live channels, active recordings and runtime versions" width="720"></a>
+<a href="screenshots/screenshot1.png"><img src="screenshots/screenshot1.png" alt="Dashboard showing live channels, active recordings, recent captures and runtime versions" width="100%"></a>
 
 **Channels:** add channels one at a time or in bulk, and see each platform's status.
 
-<a href="screenshots/screenshot2.png"><img src="screenshots/screenshot2.png" alt="Channels page with the add form and channel list" width="720"></a>
+<a href="screenshots/screenshot2.png"><img src="screenshots/screenshot2.png" alt="Channels page with the add form and channel list" width="100%"></a>
 
 **Recordings:** video playback and history with status, duration, size, filters and actions.
 
-<a href="screenshots/screenshot3.png"><img src="screenshots/screenshot3.png" alt="Recordings page with recording history and filters" width="720"></a>
+<a href="screenshots/screenshot3.png"><img src="screenshots/screenshot3.png" alt="Recordings page with recording history and filters" width="100%"></a>
 
 **Video & Chat playback:** watch a recording with its saved chat in sync beside the video.
 
-<a href="screenshots/screenshot6.png"><img src="screenshots/screenshot6.png" alt="Recording playback with chat replay beside the video" width="720"></a>
+<a href="screenshots/screenshot6.png"><img src="screenshots/screenshot6.png" alt="Recording playback with chat replay beside the video" width="100%"></a>
+
+**Watch live:** play any channel's live stream, with its chat, without leaving the app.
+
+<a href="screenshots/screenshot7.png"><img src="screenshots/screenshot7.png" alt="Live stream playing in the app with its live chat beside the video" width="100%"></a>
 
 **Activity & Logs:** channel checks, settings changes and the application log.
 
-<a href="screenshots/screenshot4.png"><img src="screenshots/screenshot4.png" alt="Activity and application log page" width="720"></a>
+<a href="screenshots/screenshot4.png"><img src="screenshots/screenshot4.png" alt="Activity and application log page" width="100%"></a>
 
 **Settings:** tool paths, platform access, monitoring interval and recording options.
 
-<a href="screenshots/screenshot5.png"><img src="screenshots/screenshot5.png" alt="Settings page with tool paths, platform access and recording options" width="720"></a>
+<a href="screenshots/screenshot5.png"><img src="screenshots/screenshot5.png" alt="Settings page with tool paths, platform access, monitoring and recording options" width="100%"></a>
 
 ---
 
